@@ -12,6 +12,7 @@
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "wrangler": "^4.171.0"
+    "wrangler": "^4.171.0",
+    "is-number": "7.0.0"
   }
 }
