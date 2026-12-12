@@ -13,7 +13,7 @@
 // rates the same diff.
 
 import Anthropic from "@anthropic-ai/sdk";
-import { aiReview, SYSTEM, type AiBinding, type AiVerdict } from "./ai.ts";
+import { aiReview, MAX_DIFF_CHARS as WA_MAX_DIFF_CHARS, SYSTEM, type AiBinding, type AiVerdict } from "./ai.ts";
 
 export interface ClaudeEnv {
   LITELLM_KEY?: string;
@@ -27,7 +27,7 @@ export const DEFAULT_MODEL = "claude-opus-5-5";
 // The old 24k-char cut let padding hide a payload; this is 8x larger.
 export const MAX_DIFF_CHARS = 200_000;
 // waitUntil work must finish ~30 s after the webhook is answered.
-const TIMEOUT_MS = 20_000;
+export const TIMEOUT_MS = 20_000;
 
 const VERDICT_SCHEMA = {
   type: "object",
@@ -56,8 +56,15 @@ export async function claudeReview(env: ClaudeEnv, title: string, diff: string, 
   if (!client) return null;
   const clipped = diff.length > MAX_DIFF_CHARS ? `${diff.slice(0, MAX_DIFF_CHARS)}\n[... diff truncated: ${diff.length - MAX_DIFF_CHARS} more characters not shown ...]` : diff;
   let res: Anthropic.Message;
+  // The SDK timeout stops at response headers; a gateway that stalls mid-body
+  // would outlive waitUntil. Abort and race the whole call against one deadline.
+  const ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { ac.abort(); reject(new Error(`timed out after ${TIMEOUT_MS} ms`)); }, TIMEOUT_MS);
+  });
   try {
-    res = await client.messages.create({
+    res = await Promise.race([deadline, client.messages.create({
       model: env.CLAUDE_MODEL || DEFAULT_MODEL,
       max_tokens: 4000,
       system: SYSTEM,
@@ -65,10 +72,12 @@ export async function claudeReview(env: ClaudeEnv, title: string, diff: string, 
       // output_config.format forces the {risk, reason} JSON shape.
       output_config: { effort: "low", format: { type: "json_schema", schema: VERDICT_SCHEMA } },
       messages: [{ role: "user", content: `Change title: ${title.slice(0, 200)}\n<diff>\n${clipped}\n</diff>` }],
-    } as Anthropic.MessageCreateParamsNonStreaming);
+    } as Anthropic.MessageCreateParamsNonStreaming, { signal: ac.signal })]);
   } catch (e) {
     console.log(JSON.stringify({ event: "claude_failed", reason: (e as Error).message?.slice(0, 200) }));
     return null;
+  } finally {
+    clearTimeout(timer);
   }
   if (res.stop_reason === "refusal") {
     const category = (res as { stop_details?: { category?: string | null } }).stop_details?.category ?? null;
@@ -93,7 +102,11 @@ const RANK = { low: 0, medium: 1, high: 2 } as const;
 export async function reviewDiff(env: ClaudeEnv & { AI: AiBinding }, title: string, diff: string, client = makeClient(env)): Promise<{ verdict: AiVerdict | null; model: string | null }> {
   const r = await claudeReview(env, title, diff, client);
   if (r && "verdict" in r) return { verdict: r.verdict, model: "claude" };
-  const w = await aiReview(env.AI, title, diff);
+  let w = await aiReview(env.AI, title, diff);
+  // Workers AI only sees the first WA_MAX_DIFF_CHARS: it can't call a longer diff clean.
+  if (w && w.risk === "low" && diff.length > WA_MAX_DIFF_CHARS) {
+    w = { risk: "medium", reason: `diff too large for the fallback model to review fully (${diff.length} chars); ${w.reason}`.slice(0, 300) };
+  }
   if (r && "refused" in r) {
     const risk = w && RANK[w.risk] > RANK.medium ? w.risk : "medium";
     const why = `Claude's ${r.refused ?? "safety"} safeguard declined to analyse this diff (often a sign it handles secrets or exploit code)`;

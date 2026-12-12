@@ -237,6 +237,7 @@ test("audit: Slack block is verbatim so raw @here in a title does not notify", (
 
 // ---- Claude review (claude.ts) — fake client, no network ----
 import { claudeReview, reviewDiff, MAX_DIFF_CHARS } from "./claude.ts";
+import { MAX_DIFF_CHARS as WA_MAX } from "./ai.ts";
 type FakeReq = { model: string; system: string; messages: { content: string }[]; output_config: { effort: string } };
 const fakeClaude = (reply: unknown, seen: FakeReq[] = []) => ({
   messages: { create: async (req: FakeReq) => { seen.push(req); if (reply instanceof Error) throw reply; return reply; } },
@@ -295,4 +296,23 @@ test("claude: a diff too large to show in full is never rated low", async () => 
   assert.equal(v.verdict.risk, "medium");
   assert.match(v.verdict.reason, /too large/);
   assert.match(seen[0].messages[0].content, /diff truncated/);
+});
+
+test("reviewDiff: the fallback can't call a diff clean beyond what it saw", async () => {
+  const big = "+x\n".repeat(WA_MAX); // longer than Workers AI reads
+  const r = await reviewDiff({ AI: workersAi("low") }, "t", big, null as never);
+  assert.equal(r.verdict?.risk, "medium");
+  assert.match(r.verdict!.reason, /too large for the fallback/);
+  const small = await reviewDiff({ AI: workersAi("low") }, "t", "+x", null as never);
+  assert.equal(small.verdict?.risk, "low");
+});
+
+test("claude: a response that stalls past the deadline is abandoned (Workers AI takes over)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let aborted = false;
+  const stalled = { messages: { create: (_req: unknown, opts: { signal: AbortSignal }) => new Promise(() => { opts.signal.addEventListener("abort", () => { aborted = true; }); }) } } as never;
+  const p = claudeReview(cenv, "t", "d", stalled);
+  t.mock.timers.tick(20_000);
+  assert.equal(await p, null);
+  assert.ok(aborted, "request was aborted");
 });

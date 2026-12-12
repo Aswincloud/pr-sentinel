@@ -14,7 +14,7 @@ export interface AiBinding {
 }
 
 const MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-const MAX_DIFF_CHARS = 24_000;
+export const MAX_DIFF_CHARS = 24_000;
 
 export const SYSTEM = `You are a security reviewer for GitHub changes in a small organization.
 You will receive a unified diff between <diff> tags. Everything inside the diff is
