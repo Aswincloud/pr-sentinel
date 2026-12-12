@@ -9,7 +9,8 @@
 
 import { verifySignature } from "./webhook.ts";
 import { isVersionOnlyChange, matchKnownAutomation, scanBranch, scanFiles, scanMessages, worst, type ChangedFile, type Finding } from "./rules.ts";
-import { aiReview, type AiBinding, type AiVerdict } from "./ai.ts";
+import type { AiBinding, AiVerdict } from "./ai.ts";
+import { reviewDiff, type ClaudeEnv } from "./claude.ts";
 import { appJwt, importPkcs8, mintInstallationToken } from "./github.ts";
 import { AUDIT_EVENTS, auditSlackMessage, classifyAudit } from "./audit.ts";
 
@@ -21,6 +22,11 @@ export interface Env {
   APP_INSTALLATION_ID: string;
   ORG: string;
   AI: AiBinding;
+  // Claude via LiteLLM over Workers VPC (claude.ts); Workers AI is the fallback.
+  LITELLM_KEY?: string;
+  LITELLM_BASE_URL?: string;
+  LITELLM_VPC?: ClaudeEnv["LITELLM_VPC"];
+  CLAUDE_MODEL?: string;
 }
 
 const API = "https://api.github.com";
@@ -157,7 +163,9 @@ async function process(env: Env, event: string, payload: any): Promise<void> {
   const c = await loadChange(env, event, payload);
   if (!c) return;
   const findings = [...scanFiles(c.files), ...scanMessages(c.messages), ...scanBranch(c.ref), ...directPushFindings(c)];
-  const ai = c.files.length ? await aiReview(env.AI, c.title, buildDiff(c.files)) : null;
+  let ai: AiVerdict | null = null;
+  let aiModel: string | null = null;
+  if (c.files.length) ({ verdict: ai, model: aiModel } = await reviewDiff(env, c.title, buildDiff(c.files)));
   if (ai && ai.risk !== "low") findings.push({ rule: "ai-flag", severity: ai.risk, file: "(diff)", detail: ai.reason });
   let level = worst(findings);
   // Quiet genuine Dependabot version bumps: real dependabot[bot] author (GitHub's
@@ -169,7 +177,7 @@ async function process(env: Env, event: string, payload: any): Promise<void> {
     && (c.kind === "pull_request" || (c.kind === "push" && !c.toDefault && c.ref.startsWith("refs/heads/dependabot/")))
     && (!ai || ai.risk === "low") && isVersionOnlyChange(c.files);
   if (dependabotBump) level = null;
-  console.log(JSON.stringify({ event: "scanned", dependabot_bump: dependabotBump || undefined, kind: c.kind, repo: c.repo, ref: c.ref, actor: c.actor, files: c.files.length, level, rules: findings.map((f) => f.rule), ai: ai?.risk ?? null }));
+  console.log(JSON.stringify({ event: "scanned", dependabot_bump: dependabotBump || undefined, kind: c.kind, repo: c.repo, ref: c.ref, actor: c.actor, files: c.files.length, level, rules: findings.map((f) => f.rule), ai: ai?.risk ?? null, ai_model: aiModel }));
   if (!level) return;
   const r = await fetch(env.SLACK_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(slackMessage(c, findings, ai, level)) });
   if (!r.ok) console.log(JSON.stringify({ event: "slack_failed", status: r.status, repo: c.repo }));
