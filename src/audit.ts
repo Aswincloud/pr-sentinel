@@ -148,6 +148,7 @@ export function auditSlackMessage(al: AuditAlert) {
   const body = [`${subject}`, `by *${esc(al.actor)}*`, al.detail ? `_${esc(al.detail)}_` : ""].filter(Boolean).join("  ·  ");
   return {
     text: esc(`${al.level.toUpperCase()} org event: ${al.what} (${al.subject}) by ${al.actor}`),
-    blocks: [{ type: "section", text: { type: "mrkdwn", text: `${head}\n${body}` } }],
+    // verbatim: Slack must not auto-link a raw "@here" in a deploy-key title etc.
+    blocks: [{ type: "section", text: { type: "mrkdwn", text: `${head}\n${body}`, verbatim: true } }],
   };
 }

@@ -228,3 +228,9 @@ test("audit: Slack message escapes attacker-controlled text", () => {
   assert.ok(!msg.includes("<!channel>"));
   assert.ok(msg.includes("&lt;!channel&gt;"));
 });
+
+test("audit: Slack block is verbatim so raw @here in a title does not notify", () => {
+  const al = classifyAudit("deploy_key", { action: "created", sender, repository, key: { title: "ci @here", read_only: true } })!;
+  const blk = auditSlackMessage(al).blocks[0] as { text: { verbatim?: boolean } };
+  assert.equal(blk.text.verbatim, true);
+});

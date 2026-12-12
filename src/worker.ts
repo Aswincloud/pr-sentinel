@@ -134,8 +134,22 @@ async function processAudit(env: Env, event: string, payload: unknown): Promise<
   const al = classifyAudit(event, payload);
   console.log(JSON.stringify({ event: "audit", github_event: event, level: al?.level ?? null, what: al?.what, subject: al?.subject, actor: al?.actor }));
   if (!al || al.level === "info") return;
-  const r = await fetch(env.SLACK_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(auditSlackMessage(al)) });
-  if (!r.ok) console.log(JSON.stringify({ event: "slack_failed", status: r.status, github_event: event }));
+  // GitHub already got its 202, so nothing redelivers a lost alert: retry
+  // 429/5xx/network errors a few times (other 4xx = bad config, no retry).
+  const body = JSON.stringify(auditSlackMessage(al));
+  let status = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise((res) => setTimeout(res, 1000 * 2 ** attempt));
+    try {
+      const r = await fetch(env.SLACK_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      status = r.status;
+      if (r.ok) return;
+      if (status !== 429 && status < 500) break;
+    } catch {
+      status = -1;
+    }
+  }
+  console.log(JSON.stringify({ event: "slack_failed", status, github_event: event, what: al.what }));
 }
 
 async function process(env: Env, event: string, payload: any): Promise<void> {
