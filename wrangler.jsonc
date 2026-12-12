@@ -8,10 +8,14 @@
   "observability": { "enabled": true },
   "routes": [{ "pattern": "pr-sentinel.aswincloud.com", "custom_domain": true }],
   "ai": { "binding": "AI" },
+  // Private LiteLLM gateway through the existing tunnel (same VPC Service as ig-voice-reply).
+  "vpc_services": [{ "binding": "LITELLM_VPC", "service_id": "01a1c540-6c43-7ae0-8e72-f8355ea2e16f" }],
   "vars": {
     "ORG": "Aswincloud",
     "APP_ID": "1597322",
-    "APP_INSTALLATION_ID": "119111837"
+    "APP_INSTALLATION_ID": "119111837",
+    "LITELLM_BASE_URL": "https://litellm.aswincloud.com",
+    "CLAUDE_MODEL": "claude-opus-5-5"
   }
-  // Secrets (wrangler secret put, never here): WEBHOOK_SECRET, SLACK_WEBHOOK_URL, APP_PRIVATE_KEY.
+  // Secrets (wrangler secret put, never here): WEBHOOK_SECRET, SLACK_WEBHOOK_URL, APP_PRIVATE_KEY, LITELLM_KEY.
 }

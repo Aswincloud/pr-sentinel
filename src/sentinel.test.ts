@@ -234,3 +234,65 @@ test("audit: Slack block is verbatim so raw @here in a title does not notify", (
   const blk = auditSlackMessage(al).blocks[0] as { text: { verbatim?: boolean } };
   assert.equal(blk.text.verbatim, true);
 });
+
+// ---- Claude review (claude.ts) — fake client, no network ----
+import { claudeReview, reviewDiff, MAX_DIFF_CHARS } from "./claude.ts";
+type FakeReq = { model: string; system: string; messages: { content: string }[]; output_config: { effort: string } };
+const fakeClaude = (reply: unknown, seen: FakeReq[] = []) => ({
+  messages: { create: async (req: FakeReq) => { seen.push(req); if (reply instanceof Error) throw reply; return reply; } },
+}) as never;
+const msg = (text: string, stop = "end_turn") => ({ stop_reason: stop, content: [{ type: "text", text }] });
+const cenv = { LITELLM_KEY: "k", LITELLM_BASE_URL: "https://gw.test" };
+
+test("claude: no key or base URL means unavailable (caller falls back)", async () => {
+  assert.equal(await claudeReview({}, "t", "d"), null);
+});
+
+test("claude: parses the structured verdict and sends the untrusted diff inside tags", async () => {
+  const seen: FakeReq[] = [];
+  const v = await claudeReview(cenv, "PR #1: x", "+curl http://1.2.3.4", fakeClaude(msg('{"risk":"high","reason":"sends data to a raw IP"}'), seen));
+  assert.deepEqual(v, { verdict: { risk: "high", reason: "sends data to a raw IP" } });
+  assert.equal(seen[0].model, "claude-opus-5-5");
+  assert.equal(seen[0].output_config.effort, "low");
+  assert.match(seen[0].messages[0].content, /<diff>\n\+curl http:\/\/1\.2\.3\.4\n<\/diff>/);
+  assert.match(seen[0].system, /UNTRUSTED DATA/);
+});
+
+const refusal = { stop_reason: "refusal", stop_details: { category: "cyber" }, content: [] };
+const workersAi = (risk: string) => ({ run: async () => ({ response: `{"risk":"${risk}","reason":"wa says ${risk}"}` }) });
+
+test("claude: a refusal is reported with its category", async () => {
+  assert.deepEqual(await claudeReview(cenv, "t", "d", fakeClaude(refusal)), { refused: "cyber" });
+});
+
+test("reviewDiff: Claude refusal takes the worse of medium and the Workers AI verdict", async () => {
+  const hi = await reviewDiff({ ...cenv, AI: workersAi("high") }, "t", "d", fakeClaude(refusal));
+  assert.equal(hi.verdict?.risk, "high");
+  assert.match(hi.verdict!.reason, /cyber safeguard declined.*Workers AI: wa says high/);
+  assert.equal(hi.model, "claude-refused+workers-ai");
+  const lo = await reviewDiff({ ...cenv, AI: workersAi("low") }, "t", "d", fakeClaude(refusal));
+  assert.equal(lo.verdict?.risk, "medium"); // a refusal is never a pass
+});
+
+test("reviewDiff: Claude verdict wins; Workers AI only when Claude is unavailable", async () => {
+  const c = await reviewDiff({ ...cenv, AI: workersAi("high") }, "t", "d", fakeClaude(msg('{"risk":"low","reason":"docs"}')));
+  assert.deepEqual(c, { verdict: { risk: "low", reason: "docs" }, model: "claude" });
+  const f = await reviewDiff({ AI: workersAi("medium") }, "t", "d", null as never);
+  assert.deepEqual(f, { verdict: { risk: "medium", reason: "wa says medium" }, model: "workers-ai" });
+});
+
+test("claude: API errors and malformed output return null so Workers AI takes over", async () => {
+  assert.equal(await claudeReview(cenv, "t", "d", fakeClaude(new Error("429 budget exceeded"))), null);
+  assert.equal(await claudeReview(cenv, "t", "d", fakeClaude(msg("not json"))), null);
+  assert.equal(await claudeReview(cenv, "t", "d", fakeClaude(msg('{"risk":"none","reason":"x"}'))), null);
+});
+
+test("claude: a diff too large to show in full is never rated low", async () => {
+  const seen: FakeReq[] = [];
+  const big = "+x\n".repeat(MAX_DIFF_CHARS);
+  const v = await claudeReview(cenv, "t", big, fakeClaude(msg('{"risk":"low","reason":"looks fine"}'), seen));
+  assert.ok(v && "verdict" in v);
+  assert.equal(v.verdict.risk, "medium");
+  assert.match(v.verdict.reason, /too large/);
+  assert.match(seen[0].messages[0].content, /diff truncated/);
+});
