@@ -36,6 +36,23 @@ Secrets (Worker secrets only): `WEBHOOK_SECRET`, `SLACK_WEBHOOK_URL`,
 `https://pr-sentinel.aswincloud.com/webhook`, content type JSON, events
 **Pull requests** + **Pushes**, secret = `WEBHOOK_SECRET`.
 
+## Org security events (`src/audit.ts`)
+
+The org audit-log API is Enterprise-only, so the same webhook is used as an
+audit feed. Tick these extra events on the hook: Organizations, Members,
+Memberships, Teams, Team adds, Repositories, Visibility changes, Deploy keys,
+Repository rulesets, Branch protection rules, Branch protection configurations,
+Security and analyses, Secret scanning alerts, Personal access token requests,
+Org blocks, Meta.
+
+HIGH and MEDIUM go to Slack; info-level events are only logged.
+
+| level | events |
+|---|---|
+| high | new owner added or invited; repo made public, deleted or transferred; org renamed; ruleset or branch protection deleted or disabled; security feature turned off; write deploy key added; secret found (incl. push-protection bypass); this webhook deleted; admin access granted |
+| medium | members, collaborators and teams added or removed; repo created public, renamed, archived or made private; rulesets edited by a human; fine-grained PAT requests; org blocks |
+| info (log only) | private repo created; rulesets edited by our own bots; secret alert resolved; deploy key removed |
+
 ## Limits
 
 An alarm, not a lock: it alerts after the change exists. Pair it with branch

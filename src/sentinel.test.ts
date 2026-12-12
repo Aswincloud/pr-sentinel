@@ -172,3 +172,59 @@ test("the org README refresh is a known automation, but only for README files", 
   assert.ok(matchKnownAutomation("Aswincloud/.github", "aswincloud-bot[bot]", readme, ["chore: auto-update public repository list"]));
   assert.equal(matchKnownAutomation("Aswincloud/.github", "aswincloud-bot[bot]", [{ filename: ".github/workflows/x.yml", status: "modified" }], ["chore: auto-update public repository list"]), null);
 });
+
+// ---- Org-level security events (audit.ts) ----
+import { classifyAudit, auditSlackMessage } from "./audit.ts";
+const sender = { login: "mallory" };
+const repository = { full_name: "Aswincloud/keys", html_url: "https://github.com/Aswincloud/keys", private: false };
+
+test("audit: repo made public / deleted / transferred are HIGH", () => {
+  assert.equal(classifyAudit("repository", { action: "publicized", sender, repository })?.level, "high");
+  assert.equal(classifyAudit("public", { sender, repository })?.level, "high");
+  assert.equal(classifyAudit("repository", { action: "deleted", sender, repository })?.level, "high");
+  assert.equal(classifyAudit("repository", { action: "transferred", sender, repository, changes: { owner: { from: { user: { login: "x" } } } } })?.level, "high");
+});
+
+test("audit: new owner is HIGH, ordinary member is MEDIUM", () => {
+  const owner = classifyAudit("organization", { action: "member_added", sender, membership: { role: "admin", user: { login: "eve" } } });
+  assert.equal(owner?.level, "high");
+  assert.match(owner!.what, /OWNER/);
+  assert.equal(classifyAudit("organization", { action: "member_added", sender, membership: { role: "member", user: { login: "eve" } } })?.level, "medium");
+});
+
+test("audit: protections removed are HIGH; our bots editing rulesets are info only", () => {
+  assert.equal(classifyAudit("repository_ruleset", { action: "deleted", sender, repository, repository_ruleset: { name: "org-baseline" } })?.level, "high");
+  assert.equal(classifyAudit("branch_protection_configuration", { action: "disabled", sender, repository })?.level, "high");
+  assert.equal(classifyAudit("repository_ruleset", { action: "edited", sender: { login: "aswincloud-bot[bot]" }, repository_ruleset: { name: "org-baseline" } })?.level, "info");
+  assert.equal(classifyAudit("repository_ruleset", { action: "edited", sender, repository_ruleset: { name: "org-baseline" } })?.level, "medium");
+});
+
+test("audit: security feature turned off names the feature", () => {
+  const al = classifyAudit("security_and_analysis", {
+    sender, repository: { ...repository, security_and_analysis: { secret_scanning: { status: "disabled" }, dependabot_security_updates: { status: "enabled" } } },
+    changes: { from: { security_and_analysis: { secret_scanning: { status: "enabled" } } } },
+  });
+  assert.equal(al?.level, "high");
+  assert.equal(al?.detail, "secret_scanning");
+});
+
+test("audit: write deploy key and push-protection bypass are HIGH", () => {
+  assert.match(classifyAudit("deploy_key", { action: "created", sender, repository, key: { title: "ci", read_only: false } })!.detail!, /WRITE/);
+  const s = classifyAudit("secret_scanning_alert", { action: "created", sender, repository, alert: { secret_type_display_name: "GitHub PAT", push_protection_bypassed: true, push_protection_bypassed_by: { login: "mallory" } } });
+  assert.equal(s?.level, "high");
+  assert.match(s!.what, /BYPASSED by mallory/);
+});
+
+test("audit: webhook deleted is HIGH; unknown events and actions are ignored", () => {
+  assert.equal(classifyAudit("meta", { action: "deleted", hook_id: 1, sender })?.level, "high");
+  assert.equal(classifyAudit("star", { action: "created", sender }), null);
+  assert.equal(classifyAudit("repository", { action: "edited", sender, repository }), null);
+  assert.equal(classifyAudit("organization", null), null);
+});
+
+test("audit: Slack message escapes attacker-controlled text", () => {
+  const al = classifyAudit("team", { action: "created", sender: { login: "<!channel>" }, team: { slug: "x" } })!;
+  const msg = JSON.stringify(auditSlackMessage(al));
+  assert.ok(!msg.includes("<!channel>"));
+  assert.ok(msg.includes("&lt;!channel&gt;"));
+});

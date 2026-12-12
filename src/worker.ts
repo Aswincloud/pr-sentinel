@@ -1,7 +1,8 @@
 // pr-sentinel: scans every pull request and every push across the org and
 // alerts Slack immediately when a change looks like an attack.
 //
-// Fed by an org webhook (events: pull_request, push). It never runs code from
+// Fed by an org webhook (events: pull_request, push, plus the org-level events
+// in audit.ts AUDIT_EVENTS). It never runs code from
 // the change: it reads the diff as text through a short-lived, read-only
 // GitHub App token, applies deterministic rules, then asks Workers AI for a
 // second opinion. Rules alert on their own; the AI can only add.
@@ -10,6 +11,7 @@ import { verifySignature } from "./webhook.ts";
 import { isVersionOnlyChange, matchKnownAutomation, scanBranch, scanFiles, scanMessages, worst, type ChangedFile, type Finding } from "./rules.ts";
 import { aiReview, type AiBinding, type AiVerdict } from "./ai.ts";
 import { appJwt, importPkcs8, mintInstallationToken } from "./github.ts";
+import { AUDIT_EVENTS, auditSlackMessage, classifyAudit } from "./audit.ts";
 
 export interface Env {
   WEBHOOK_SECRET: string;
@@ -126,7 +128,18 @@ export function slackMessage(c: Change, findings: Finding[], ai: AiVerdict | nul
   };
 }
 
+// Org-level security events (member/owner changes, repos going public, rulesets
+// deleted, protections turned off, secret alerts...). See audit.ts.
+async function processAudit(env: Env, event: string, payload: unknown): Promise<void> {
+  const al = classifyAudit(event, payload);
+  console.log(JSON.stringify({ event: "audit", github_event: event, level: al?.level ?? null, what: al?.what, subject: al?.subject, actor: al?.actor }));
+  if (!al || al.level === "info") return;
+  const r = await fetch(env.SLACK_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(auditSlackMessage(al)) });
+  if (!r.ok) console.log(JSON.stringify({ event: "slack_failed", status: r.status, github_event: event }));
+}
+
 async function process(env: Env, event: string, payload: any): Promise<void> {
+  if (AUDIT_EVENTS.has(event)) return processAudit(env, event, payload);
   const c = await loadChange(env, event, payload);
   if (!c) return;
   const findings = [...scanFiles(c.files), ...scanMessages(c.messages), ...scanBranch(c.ref), ...directPushFindings(c)];
