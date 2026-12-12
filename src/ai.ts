@@ -28,6 +28,12 @@ postinstall etc.); downloading and executing code; contacting raw IP addresses;
 obfuscation; deleting logs or workflow runs; weakening CI/security checks.
 Ordinary feature, refactor, docs and dependency-bump changes are low risk.
 
+Public identifiers are NOT secrets and are low risk on their own: GitHub App IDs
+and client IDs (e.g. "Iv23..."), OAuth client IDs, account/zone/project IDs,
+public keys, URLs, and references like \${{ secrets.NAME }}. Only flag a hardcoded
+credential when the value itself looks like a token, password or private key
+(e.g. "ghp_", "github_pat_", "sk-", "AKIA", "-----BEGIN ... PRIVATE KEY-----").
+
 Reply with ONLY a JSON object: {"risk":"high"|"medium"|"low","reason":"<one sentence, max 200 chars>"}`;
 
 export async function aiReview(ai: AiBinding, title: string, diff: string): Promise<AiVerdict | null> {
