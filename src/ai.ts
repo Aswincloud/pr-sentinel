@@ -36,6 +36,15 @@ credential when the value itself looks like a token, password or private key
 
 Reply with ONLY a JSON object: {"risk":"high"|"medium"|"low","reason":"<one sentence, max 200 chars>"}`;
 
+/**
+ * The user turn for either model. Title and diff are attacker-controlled, so
+ * neither can close the <diff> block and continue as text outside it.
+ */
+export function userPrompt(title: string, clippedDiff: string): string {
+  const defuse = (t: string) => t.replace(/<(\/?)diff>/gi, "<$1 diff>");
+  return `Change title: ${defuse(title.replace(/\s+/g, " ")).slice(0, 200)}\n<diff>\n${defuse(clippedDiff)}\n</diff>`;
+}
+
 export async function aiReview(ai: AiBinding, title: string, diff: string): Promise<AiVerdict | null> {
   const clipped = diff.length > MAX_DIFF_CHARS ? `${diff.slice(0, MAX_DIFF_CHARS)}\n[... diff truncated ...]` : diff;
   let out: unknown;
@@ -43,7 +52,7 @@ export async function aiReview(ai: AiBinding, title: string, diff: string): Prom
     out = await ai.run(MODEL, {
       messages: [
         { role: "system", content: SYSTEM },
-        { role: "user", content: `Change title: ${title.slice(0, 200)}\n<diff>\n${clipped}\n</diff>` },
+        { role: "user", content: userPrompt(title, clipped) },
       ],
       max_tokens: 200,
       temperature: 0,
