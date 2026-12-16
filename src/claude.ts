@@ -13,7 +13,7 @@
 // rates the same diff.
 
 import Anthropic from "@anthropic-ai/sdk";
-import { aiReview, MAX_DIFF_CHARS as WA_MAX_DIFF_CHARS, SYSTEM, type AiBinding, type AiVerdict } from "./ai.ts";
+import { aiReview, MAX_DIFF_CHARS as WA_MAX_DIFF_CHARS, SYSTEM, userPrompt, type AiBinding, type AiVerdict } from "./ai.ts";
 
 export interface ClaudeEnv {
   LITELLM_KEY?: string;
@@ -71,7 +71,7 @@ export async function claudeReview(env: ClaudeEnv, title: string, diff: string, 
       // Effort low: one-shot classification, inside a 20 s budget.
       // output_config.format forces the {risk, reason} JSON shape.
       output_config: { effort: "low", format: { type: "json_schema", schema: VERDICT_SCHEMA } },
-      messages: [{ role: "user", content: `Change title: ${title.slice(0, 200)}\n<diff>\n${clipped}\n</diff>` }],
+      messages: [{ role: "user", content: userPrompt(title, clipped) }],
     } as Anthropic.MessageCreateParamsNonStreaming, { signal: ac.signal })]);
   } catch (e) {
     console.log(JSON.stringify({ event: "claude_failed", reason: (e as Error).message?.slice(0, 200) }));

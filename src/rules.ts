@@ -27,8 +27,44 @@ const LIFECYCLE = /"(preinstall|install|postinstall|prepare|prepublish|prepublis
 const SECRET_REF = /\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}|\btoJSON\(\s*secrets\s*\)/;
 const OBFUSCATE = /\bbase64\b|\bxxd\b|\bod\s+-|\bfold\s+-w|\brev\b|\bsed\s+'s\/\.\/|\bgzip\b|\bopenssl\s+enc\b|\|\s*tr\s/;
 const EGRESS = /\bcurl\b|\bwget\b|\bnc\b|\bInvoke-WebRequest\b|https?:\/\//;
-const BARE_IP_URL = /https?:\/\/(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?/;
-const PIPE_SHELL = /\|\s*(?:ba|z)?sh\b|\beval\s+"?\$\(/;
+// A URL whose host is an address rather than a name: dotted IPv4, bracketed
+// IPv6, or one bare number (decimal / hex spelling of an IPv4 address).
+const IP_URL = /https?:\/\/(?:[^\s\/@"'`]*@)?((?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-fA-F:.]+\]|0[xX][0-9a-fA-F]{1,8}|\d{8,10})(?![\w.-])/g;
+// This machine only (dev servers, health checks): nothing can be sent there.
+const LOOPBACK = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|\[::1?\])$/;
+const hasBareIpUrl = (text: string): boolean => {
+  for (const m of text.matchAll(IP_URL)) if (!LOOPBACK.test(m[1]!)) return true;
+  return false;
+};
+const SHELL = "(?:sudo\\s+(?:-\\S+\\s+)*)?(?:ba|z|da|k)?sh\\b";
+const PIPE_SHELL = new RegExp(
+  `\\|\\s*${SHELL}` // curl … | sh, … | sudo bash
+  + "|\\beval\\s+\"?\\$\\(" // eval "$(…)"
+  + "|\\b(?:ba|z)?sh\\s+(?:-c\\s+\"?\\$\\(|<\\()\\s*(?:curl|wget)\\b" // bash <(curl …), sh -c "$(curl …)"
+  + "|\\b(?:curl|wget)\\b[^|\\n]{0,400}\\|\\s*(?:sudo\\s+)?(?:python[0-9.]*|node|perl|ruby|php)\\b", // curl … | python
+);
+
+// ---- Lockfiles ------------------------------------------------------------
+//
+// A lockfile decides where every package is downloaded from. A changed entry
+// that points away from the public registry (another host, a git URL, a
+// tarball) swaps the code that gets installed without touching the manifest.
+const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum|Cargo\.lock|poetry\.lock|requirements[\w-]*\.txt)$/;
+const JS_LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock)$/;
+const PUBLIC_REGISTRIES = new Set(["registry.npmjs.org", "registry.yarnpkg.com"]);
+const SOURCE_URL = /(?:git\+)?(?:https?|ssh|git|file):\/\/?([^\/\s"'#?]*)/;
+
+/** First host an added lockfile line downloads from that isn't a public registry, or null. */
+export function foreignLockfileSource(patch = ""): string | null {
+  for (const l of addedLines(patch)) {
+    if (!/\b(resolved|tarball)\b/.test(l)) continue;
+    const m = SOURCE_URL.exec(l);
+    if (!m) continue;
+    const host = (m[1] ?? "").split("@").pop()!.toLowerCase();
+    if (!PUBLIC_REGISTRIES.has(host)) return (host || m[0]).slice(0, 80);
+  }
+  return null;
+}
 
 export function scanFiles(files: ChangedFile[]): Finding[] {
   const out: Finding[] = [];
@@ -61,6 +97,17 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
       add("npm-lifecycle-script", "high", name, "adds an npm install-time lifecycle script");
     }
 
+    // GitHub leaves the patch out when a file's diff is very large. For the
+    // files the rules above depend on, "no diff to read" is not "nothing found".
+    if ((isWorkflow(name) || /(^|\/)package\.json$/.test(name)) && (f.status === "added" || f.status === "modified") && !f.patch) {
+      add("unscannable-file", "medium", name, "diff too large or not provided; the rules could not read it");
+    }
+
+    if (JS_LOCKFILE.test(name)) {
+      const host = foreignLockfileSource(f.patch);
+      if (host) add("lockfile-foreign-source", "medium", name, `lockfile entry downloads from outside the public registry: ${host}`);
+    }
+
     const base = name.split("/").pop() ?? name;
     if (f.status === "added" && /^\.ci-[a-z0-9]{4,}\.sh$/.test(base)) {
       add("campaign-script", "high", name, "hidden .ci-*.sh script (WFX Phantom pattern)");
@@ -68,7 +115,7 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
       add("hidden-script", "medium", name, "adds a hidden script file");
     }
 
-    if (BARE_IP_URL.test(body)) add("bare-ip-url", "high", name, "contacts a raw IP address");
+    if (hasBareIpUrl(body)) add("bare-ip-url", "high", name, "contacts a raw IP address");
     if (PIPE_SHELL.test(body)) add("pipe-to-shell", "high", name, "pipes downloaded content to a shell / eval");
     if (/\/exfil\b|WF_CALLBACK|WF_CTOKEN|api\.telegram\.org\/bot/.test(body)) {
       add("known-exfil-marker", "high", name, "known exfiltration marker");
@@ -115,29 +162,49 @@ export const worst = (fs: Finding[]): Severity | null =>
 // branch name cannot fake); this function checks the CONTENT, so a hijacked
 // "dependabot" PR that slips in a new step, script or postinstall still alerts.
 
-const USES_LINE = /^\s*(-\s+)?uses:\s+[\w.-]+\/[\w./-]+@([0-9a-f]{40}|v?\d[\w.-]*)(\s+#\s*v?\d[\w.-]*)?\s*$/;
-const MANIFEST_VERSION_LINE = /^\s*"(@[\w.-]+\/)?[\w.-]+"\s*:\s*"[~^><=]*\s*\d[\w.+-]*"\s*,?\s*$/;
-const LOCKFILE = /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum|Cargo\.lock|poetry\.lock|requirements[\w-]*\.txt)$/;
+const USES_LINE = /^\s*(-\s+)?uses:\s+([\w.-]+\/[\w./-]+)@([0-9a-f]{40}|v?\d[\w.-]*)(\s+#\s*v?\d[\w.-]*)?\s*$/;
+const MANIFEST_VERSION_LINE = /^\s*"((?:@[\w.-]+\/)?[\w.-]+)"\s*:\s*"[~^><=]*\s*\d[\w.+-]*"\s*,?\s*$/;
+const GO_REQUIRE_LINE = /^\s*(?:require\s+)?([\w./-]+)\s+v\d[\w.+-]*\s*$/;
 const MANIFEST = /(^|\/)(package\.json|go\.mod|Cargo\.toml|pyproject\.toml)$/;
 
-function changedLines(patch = ""): string[] {
-  return patch.split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l)).map((l) => l.slice(1));
+/** Changed lines split by side, without the leading "+" / "-" and without blanks. */
+function changedSides(patch = ""): { removed: string[]; added: string[] } {
+  const removed: string[] = [], added: string[] = [];
+  for (const l of patch.split("\n")) {
+    if (!/^[+-]/.test(l) || /^(\+\+\+|---)/.test(l) || l.slice(1).trim() === "") continue;
+    (l[0] === "+" ? added : removed).push(l.slice(1));
+  }
+  return { removed, added };
 }
 
 export function isVersionOnlyChange(files: ChangedFile[]): boolean {
   if (files.length === 0) return false;
   for (const f of files) {
     if (f.status !== "modified") return false; // bumps never add, delete or rename files
-    if (LOCKFILE.test(f.filename)) continue; // generated; its manifest is checked below
-    const lines = changedLines(f.patch).filter((l) => l.trim() !== "");
-    if (f.patch === undefined || lines.length === 0) return false;
-    if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(f.filename)) {
-      if (!lines.every((l) => USES_LINE.test(l))) return false;
-    } else if (MANIFEST.test(f.filename)) {
-      if (!lines.every((l) => MANIFEST_VERSION_LINE.test(l) || /^\s*(require\s+)?[\w./-]+\s+v\d[\w.+-]*\s*$/.test(l))) return false;
-    } else {
-      return false;
+    if (LOCKFILE.test(f.filename)) {
+      // Generated; its manifest is checked below. But it may not repoint a download.
+      if (foreignLockfileSource(f.patch)) return false;
+      continue;
     }
+    const { removed, added } = changedSides(f.patch);
+    if (f.patch === undefined || removed.length + added.length === 0) return false;
+    const line = /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f.filename) ? [USES_LINE] : MANIFEST.test(f.filename) ? [MANIFEST_VERSION_LINE, GO_REQUIRE_LINE] : null;
+    if (!line) return false;
+    // What each line bumps: the action (owner/repo/path) or the package name.
+    const subject = (l: string): string | null => {
+      for (const re of line) {
+        const m = re.exec(l);
+        if (m) return (re === USES_LINE ? m[2] : m[1]) ?? null;
+      }
+      return null;
+    };
+    const before = removed.map(subject), after = added.map(subject);
+    if (before.includes(null) || after.includes(null)) return false;
+    // A bump changes versions, never WHAT is depended on: the same names must
+    // appear on both sides, so a swapped-in look-alike package or action alerts.
+    if (before.length !== after.length) return false;
+    const x = (before as string[]).sort(), y = (after as string[]).sort();
+    if (x.some((n, i) => n !== y[i])) return false;
   }
   return true;
 }
