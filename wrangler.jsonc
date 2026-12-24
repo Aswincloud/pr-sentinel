@@ -23,8 +23,9 @@
   },
   "queues": {
     "producers": [{ "binding": "GATE_QUEUE", "queue": "pr-gate" }],
-    // One PR per invocation; max_retries + 1 = MAX_ATTEMPTS in src/worker.ts.
-    "consumers": [{ "queue": "pr-gate", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 4, "max_concurrency": 5 }]
+    // One PR per invocation. A verdict comes after MAX_ATTEMPTS (src/worker.ts); the
+    // remaining retries, 15 min apart, cover a GitHub outage of about 6 hours.
+    "consumers": [{ "queue": "pr-gate", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 30, "max_concurrency": 5 }]
   }
   // Secrets (wrangler secret put, never here): WEBHOOK_SECRET, SLACK_WEBHOOK_URL, APP_PRIVATE_KEY, LITELLM_KEY,
   // GATE_APP_PRIVATE_KEY.

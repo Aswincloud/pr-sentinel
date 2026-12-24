@@ -44,7 +44,9 @@ test("gate: content nobody could read is never clean; images and plain renames a
   assert.equal(unreadableFiles([f("src/huge.ts", { changes: 9000 })]).length, 1);
   assert.equal(unreadableFiles([f("bin/tool")]).length, 1);
   assert.equal(unreadableFiles([f("x.wasm")]).length, 1);
-  assert.equal(unreadableFiles([f("logo.png"), f("b.ts", { status: "renamed" }), f("gone.bin", { status: "removed" })]).length, 0);
+  assert.equal(unreadableFiles([f("logo.png"), f("b.ts", { status: "renamed", identical: true }), f("gone.bin", { status: "removed" })]).length, 0);
+  assert.equal(unreadableFiles([f("tool", { status: "renamed" })]).length, 1); // bytes may have changed
+  assert.equal(unreadableFiles([f("src/auth.ts", { status: "removed", changes: 9000 })]).length, 1); // nobody saw what went
 });
 
 test("gate: oversized perf data is allowed in its own repo and folder only", () => {
@@ -59,7 +61,7 @@ test("gate: oversized perf data is allowed in its own repo and folder only", () 
 const bump: ChangedFile = { filename: ".github/workflows/ci.yml", status: "modified", changes: 2,
   patch: `-      - uses: actions/checkout@${OLD} # v7.0.0\n+      - uses: actions/checkout@${SHA} # v7.0.1` };
 const dbCommit = (over: Partial<PrCommit> = {}): PrCommit =>
-  ({ author: { login: "dependabot[bot]" }, commit: { message: "bump", verification: { verified: true } }, ...over });
+  ({ author: { login: "dependabot[bot]" }, committer: { login: "web-flow" }, commit: { message: "bump", verification: { verified: true } }, ...over });
 
 test("gate: a genuine Dependabot bump may touch workflow pins", () => {
   assert.equal(isGenuineDependabot("dependabot[bot]", [dbCommit()], [bump]), true);
@@ -72,9 +74,16 @@ test("gate: a commit pushed onto Dependabot's branch, or unsigned, is not genuin
   assert.equal(isGenuineDependabot("dependabot[bot]", [dbCommit(), dbCommit({ author: { login: "Aswinmcw" } })], [bump]), false);
   assert.equal(isGenuineDependabot("dependabot[bot]", [dbCommit({ commit: { message: "x", verification: { verified: false } } })], [bump]), false);
   assert.equal(isGenuineDependabot("dependabot[bot]", [dbCommit({ author: null })], [bump]), false);
+  // Author field forged, signed with the attacker's own valid key.
+  assert.equal(isGenuineDependabot("dependabot[bot]", [dbCommit({ committer: { login: "Aswinmcw" } })], [bump]), false);
   assert.equal(isGenuineDependabot("Aswinmcw", [dbCommit()], [bump]), false);
   assert.equal(isGenuineDependabot("dependabot[bot]", [dbCommit()], [src("src/a.ts")]), false);
   assert.equal(isGenuineDependabot("dependabot[bot]", [], [bump]), false);
+});
+
+test("gate: a genuine bump with an unreadable lockfile is blocked", () => {
+  const lock: ChangedFile = { filename: "package-lock.json", status: "modified", changes: 9000 };
+  assert.equal(decide({ ...base, files: [bump, lock], genuineDependabot: true }).blocked, true);
 });
 
 test("gate: a genuine bump is still blocked by any other finding", () => {
@@ -122,9 +131,14 @@ test("gate: which deliveries become jobs", () => {
   assert.equal(gateJob(genv, "pull_request", { action: "edited", changes: { title: {} }, repository, pull_request }), null);
   assert.equal(gateJob(genv, "pull_request", { action: "closed", repository, pull_request }), null);
   assert.equal(gateJob(genv, "pull_request", { action: "opened", repository: { full_name: "Evil/app" }, pull_request }), null);
-  assert.equal((gateJob(genv, "pull_request_review", { action: "submitted", repository, pull_request, review: { user: { login: "aswin-coder" } } }) as { rescan?: boolean }).rescan, true);
-  assert.equal(gateJob(genv, "pull_request_review", { action: "submitted", repository, pull_request, review: { user: { login: "someone" } } }), null);
-  assert.equal(gateJob(genv, "merge_group", { action: "checks_requested", repository, merge_group: { head_sha: GROUP, head_ref: "r" } })?.type, "merge_group");
+  assert.equal((gateJob(genv, "pull_request_review", { action: "submitted", repository, pull_request, review: { state: "approved", user: { login: "aswin-coder" } } }) as { rescan?: boolean }).rescan, true);
+  assert.equal(gateJob(genv, "pull_request_review", { action: "submitted", repository, pull_request, review: { state: "approved", user: { login: "someone" } } }), null);
+  assert.equal(gateJob(genv, "pull_request_review", { action: "submitted", repository, pull_request, review: { state: "commented", user: { login: "Aswin-coder" } } }), null);
+  const ref = `refs/heads/gh-readonly-queue/main/pr-7-${OLD}`, sender = { login: "github-merge-queue[bot]" };
+  assert.deepEqual(gateJob(genv, "push", { repository, ref, sender, after: GROUP }), { type: "merge_group", repo: "Aswincloud/app", sha: GROUP, ref });
+  assert.equal(gateJob(genv, "push", { repository, ref, sender, deleted: true }), null);
+  // Anyone can push a branch with a queue-like name: it must not earn a check.
+  assert.equal(gateJob(genv, "push", { repository, ref, sender: { login: "Aswinmcw" }, after: GROUP }), null);
   assert.equal(gateJob(genv, "push", { repository }), null);
 });
 
@@ -145,7 +159,7 @@ const PEM = `-----BEGIN PRIVATE KEY-----\n${Buffer.from(await crypto.subtle.expo
 const GATE_APP = 777;
 
 interface World {
-  head?: string; base?: string; state?: string; totalCommits?: number; author?: string; files?: ChangedFile[]; reviews?: unknown[];
+  head?: string; base?: string; state?: string; totalCommits?: number; reviewsOverTime?: unknown[][]; checksDown?: boolean; author?: string; files?: ChangedFile[]; reviews?: unknown[];
   checks?: Record<string, { id: number; status: string; conclusion: string | null; app: { id: number } }[]>;
   claude?: { risk: string; reason: string } | "down" | "refusal"; githubDown?: boolean;
 }
@@ -154,7 +168,7 @@ interface World {
 async function play(w: World, opts: { mode?: string; attempt?: number; job?: Parameters<typeof runGateJob>[1] } = {}) {
   const checks: Record<string, { id: number; status: string; conclusion: string | null; app: { id: number }; title?: string }[]> = structuredClone(w.checks ?? {});
   const slack: string[] = [];
-  let id = 1000, asked = 0;
+  let id = 1000, asked = 0, reviewReads = 0;
   const json = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
   const real = globalThis.fetch;
   const github = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -173,11 +187,13 @@ async function play(w: World, opts: { mode?: string; attempt?: number; job?: Par
     if (w.githubDown && path.includes("/pulls/")) return json({}, 502);
     if (/\/pulls\/7$/.test(path)) return json({ number: 7, title: "a change", state: w.state ?? "open", html_url: "https://github.com/Aswincloud/app/pull/7", changed_files: (w.files ?? base.files).length, user: { login: w.author ?? "Aswinmcw" }, head: { sha: w.head ?? SHA, ref: "feature" }, base: { ref: w.base ?? "main", repo: { default_branch: "main" } } });
     const commits = [{ author: { login: "Aswinmcw" }, commit: { message: "feat: x", verification: { verified: true } } }];
-    if (path.startsWith(`/repos/Aswincloud/app/compare/main...${SHA}`)) return json({ files: w.files ?? base.files, commits, total_commits: w.totalCommits ?? 1 });
+    if (path.startsWith(`/repos/Aswincloud/app/compare/main...${SHA}`)) return json({ files: w.files ?? base.files, commits, total_commits: w.totalCommits ?? 1, merge_base_commit: { sha: OLD } });
     // The PR's own file list, i.e. against its own base: empty for a PR into a branch that already has the change.
     if (path.includes("/pulls/7/files")) return json([]);
     if (path.includes("/pulls/7/commits")) return json(commits);
-    if (path.includes("/pulls/7/reviews")) return json(w.reviews ?? []);
+    if (path.includes("/git/trees/")) return json({ tree: [{ path: "old.ts", sha: "blob1" }] });
+    if (path.includes("/pulls/7/reviews")) return json(w.reviewsOverTime ? w.reviewsOverTime[Math.min(reviewReads++, w.reviewsOverTime.length - 1)] : w.reviews ?? []);
+    if (w.checksDown && path.includes("check-runs")) return json({}, 503);
     const list = /\/commits\/([0-9a-f]{40})\/check-runs/.exec(path);
     if (list) return json({ check_runs: checks[list[1]!] ?? [] });
     if (method === "POST" && path.endsWith("/check-runs")) {
@@ -258,6 +274,41 @@ test("job: an approval review releases without another AI call or alert", async 
   assert.equal(r.asked, 0);
 });
 
+test("job: an approval withdrawn or given while we decide wins in the end", async () => {
+  const claude = { risk: "medium", reason: "auth change" }, yes = [rv("Aswin-coder", "APPROVED")], no = [rv("Aswin-coder", "CHANGES_REQUESTED")];
+  assert.equal((await play({ claude, reviewsOverTime: [yes, no] })).last(SHA)?.conclusion, "failure");
+  assert.equal((await play({ claude, reviewsOverTime: [[], yes] })).last(SHA)?.conclusion, "success");
+  const rescan = await play({ claude, reviewsOverTime: [yes, no] }, { job: { type: "pr", repo: "Aswincloud/app", number: 7, sha: SHA, rescan: true } });
+  assert.equal(rescan.last(SHA)?.conclusion, "failure");
+});
+
+test("job: more reviews than we read means no approval", async () => {
+  const claude = { risk: "medium", reason: "auth change" };
+  const many = Array.from({ length: 100 }, () => rv("Aswin-coder", "APPROVED")); // every page full
+  assert.equal((await play({ claude, reviews: many })).last(SHA)?.conclusion, "failure");
+});
+
+test("job: a rename is trusted only when the file's bytes are unchanged", async () => {
+  const moved = (sha: string): ChangedFile[] => [{ filename: "new.ts", previous_filename: "old.ts", status: "renamed", changes: 0, sha }];
+  assert.equal((await play({ files: moved("blob1") })).last(SHA)?.conclusion, "success");
+  assert.equal((await play({ files: moved("blob2") })).last(SHA)?.conclusion, "failure");
+});
+
+test("job: rule findings are alerted at once even while Claude is down", async () => {
+  const files = [src("package.json", '+    "postinstall": "node x.js",')];
+  const first = await play({ claude: "down", files });
+  assert.equal(first.outcome, "retry");
+  assert.equal(first.slack.length, 1);
+  assert.equal((await play({ claude: "down", files }, { attempt: 2 })).slack.length, 0);
+});
+
+test("job: keeps retrying when even the 'could not scan' verdict can't be written", async () => {
+  assert.equal((await play({ checksDown: true }, { attempt: MAX_ATTEMPTS })).outcome, "retry");
+  const later = await play({}, { attempt: MAX_ATTEMPTS + 3 }); // GitHub is back: a real verdict
+  assert.equal(later.outcome, "ack");
+  assert.equal(later.last(SHA)?.conclusion, "success");
+});
+
 test("job: a delivery for a commit that is no longer the head does nothing", async () => {
   assert.equal((await play({ head: OLD })).checks[SHA], undefined);
   assert.equal((await play({ state: "closed" })).checks[SHA], undefined);
@@ -304,6 +355,28 @@ test("queue: waits for an unfinished scan, then fails", async () => {
   const w = { checks: run(null, GATE_APP, "in_progress") };
   assert.equal((await play(w, { job: mg })).outcome, "retry");
   assert.equal((await play(w, { job: mg, attempt: MAX_ATTEMPTS })).last(GROUP)?.conclusion, "failure");
+});
+
+test("worker: a person's push to a queue-named branch is scanned like any other", async () => {
+  const asked: string[] = [], real = globalThis.fetch;
+  globalThis.fetch = (async (u: RequestInfo | URL) => { asked.push(String(u)); return new Response("{}", { status: 500 }); }) as typeof fetch;
+  const send = async (login: string) => {
+    asked.length = 0;
+    const env = { ORG: "Aswincloud", WEBHOOK_SECRET: "s", APP_ID: "1", APP_INSTALLATION_ID: "1", APP_PRIVATE_KEY: PEM, SLACK_WEBHOOK_URL: "https://slack.test/hook" } as unknown as Env;
+    const body = JSON.stringify({ repository, ref: `refs/heads/gh-readonly-queue/main/pr-7-${OLD}`, before: "0".repeat(40), after: SHA, sender: { login } });
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode("s"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const sig = `sha256=${Buffer.from(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body))).toString("hex")}`;
+    let work: Promise<unknown> = Promise.resolve();
+    await worker.fetch(new Request("https://x/webhook", { method: "POST", body, headers: { "X-GitHub-Event": "push", "X-Hub-Signature-256": sig } }), env, { waitUntil(p: Promise<unknown>) { work = p; } } as unknown as ExecutionContext);
+    await work;
+    return asked.some((u) => u.includes("api.github.com"));
+  };
+  try {
+    assert.equal(await send("github-merge-queue[bot]"), false);
+    assert.equal(await send("Aswinmcw"), true);
+  } finally {
+    globalThis.fetch = real;
+  }
 });
 
 test("worker: only signed PR deliveries are queued", async () => {

@@ -55,14 +55,25 @@ export function gateJob(env: GateEnv, event: string, p: any): GateJob | null {
     || (p.action === "edited" && p.changes?.base))) {
     return { type: "pr", repo, number: p.pull_request.number, sha: p.pull_request.head.sha };
   }
-  if (event === "pull_request_review" && ["submitted", "dismissed"].includes(p.action)
+  // Only reviews that change whether the PR is approved, not plain comments.
+  if (event === "pull_request_review" && ["submitted", "dismissed"].includes(p.action) && p.review?.state !== "commented"
     && p.pull_request?.state === "open" && approvers(env).includes(String(p.review?.user?.login ?? "").toLowerCase())) {
     return { type: "pr", repo, number: p.pull_request.number, sha: p.pull_request.head.sha, rescan: true };
   }
-  if (event === "merge_group" && p.action === "checks_requested") {
-    return { type: "merge_group", repo, sha: p.merge_group.head_sha, ref: p.merge_group.head_ref };
-  }
+  // The merge_group event only goes to Apps with their own webhook. The org hook
+  // sees the same thing as the push that creates the queue's branch.
+  if (event === "push" && isMergeQueuePush(p) && !p.deleted) return { type: "merge_group", repo, sha: p.after, ref: p.ref };
   return null;
+}
+
+/**
+ * A push by GitHub's own merge queue. The branch name proves nothing: anyone with
+ * write access can push a branch called gh-readonly-queue/..., so check who did it
+ * ("[bot]" logins can't be registered by people).
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function isMergeQueuePush(p: any): boolean {
+  return p?.sender?.login === "github-merge-queue[bot]" && mergeGroupPr(String(p?.ref ?? "")) !== null;
 }
 
 /** PR number from a merge-queue branch: refs/heads/gh-readonly-queue/<base>/pr-<n>-<sha>. */
@@ -95,7 +106,8 @@ export function sensitiveFiles(files: ChangedFile[]): { file: string; why: strin
   return out;
 }
 
-// Binary formats that can't run by themselves.
+// Binary formats that don't run by themselves. (Code that runs one anyway, say a
+// program named x.png, is itself text in the diff, or a sensitive file.)
 const PASSIVE_BINARY = /\.(png|jpe?g|gif|webp|avif|ico|bmp|pdf|woff2?|ttf|otf|eot|mp[34]|webm|ogg|wav|stl|3mf)$/i;
 
 // Generated data too big for GitHub to diff, which nothing executes. Keep each
@@ -106,26 +118,30 @@ const BULK_DATA: { repo: string; files: RegExp }[] = [
 
 /** Changed files whose content the API did not show us, so nothing reviewed it. */
 export function unreadableFiles(files: ChangedFile[], repo = ""): { file: string; why: string }[] {
-  return files.filter((f) => f.status !== "removed" && f.patch === undefined).flatMap((f) => {
+  return files.filter((f) => f.patch === undefined).flatMap((f) => {
     if (BULK_DATA.some((d) => d.repo === repo && d.files.test(f.filename) && !f.filename.includes(".."))) return [];
     if ((f.changes ?? 0) > 0) return [{ file: f.filename, why: "diff too large for GitHub to show" }];
-    if (f.status === "renamed" || PASSIVE_BINARY.test(f.filename)) return [];
+    // A rename can change a binary's bytes too: only trust it when the blob is the same.
+    if (f.status === "removed" || f.identical || PASSIVE_BINARY.test(f.filename)) return [];
     return [{ file: f.filename, why: "binary or empty file, content not reviewable" }];
   });
 }
 
 export interface PrCommit {
   author?: { login?: string } | null;
+  committer?: { login?: string } | null;
   commit: { message: string; verification?: { verified?: boolean } };
 }
 
 /**
- * A real Dependabot bump: PR and every commit by dependabot[bot], each signed by
- * GitHub (so nobody pushed onto its branch), and only versions changed.
+ * A real Dependabot bump: PR and every commit by dependabot[bot], and only
+ * versions changed. Anyone can put Dependabot in a commit's author field, so the
+ * commit must also be committed and signed by GitHub itself: committer "web-flow"
+ * with a valid signature. Signing as web-flow takes GitHub's own key.
  */
 export function isGenuineDependabot(author: string, commits: PrCommit[], files: ChangedFile[]): boolean {
   return author === "dependabot[bot]" && commits.length > 0
-    && commits.every((c) => c.author?.login === "dependabot[bot]" && c.commit.verification?.verified === true)
+    && commits.every((c) => c.author?.login === "dependabot[bot]" && c.committer?.login === "web-flow" && c.commit.verification?.verified === true)
     && isVersionOnlyChange(files);
 }
 
@@ -143,8 +159,8 @@ export function decide(input: {
     for (const s of sensitiveFiles(files)) {
       if (!findings.some((f) => f.file === s.file)) reasons.push(`sensitive file, needs a person: ${s.why} [${s.file}]`);
     }
-    for (const u of unreadableFiles(files, repo)) reasons.push(`could not be reviewed: ${u.why} [${u.file}]`);
   }
+  for (const u of unreadableFiles(files, repo)) reasons.push(`could not be reviewed: ${u.why} [${u.file}]`);
   if (files.length > 0) {
     // The Workers AI fallback is fine for an alert but too weak to clear a merge.
     if (!ai || !aiModel?.startsWith("claude")) reasons.push("Claude could not review this change");
@@ -248,14 +264,18 @@ export async function findApproval(env: GateEnv, token: string, repo: string, nu
   for (let page = 1; page <= 10; page++) {
     const batch = await api<Review[]>(token, "GET", `/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`);
     all.push(...batch);
-    if (batch.length < 100) break;
+    if (batch.length < 100) return approvalFor(all, allowed, author, sha);
   }
-  return approvalFor(all, allowed, author, sha);
+  // Oldest come first: past the cap we can't see whether an approval still stands.
+  return null;
 }
 
 /**
  * The merge queue tests a new commit, and a required check must pass there too.
- * It carries over the result of the queued PR's current head.
+ * It carries over the result of the queued PR's current head. A group can also
+ * contain the PRs queued ahead of it; each of those needed this check to be
+ * queued and has its own group, and org-baseline's ALLGREEN grouping never merges
+ * a group whose predecessors failed.
  */
 export async function runMergeGroupJob(env: GateEnv, job: Extract<GateJob, { type: "merge_group" }>, lastAttempt: boolean): Promise<void> {
   const token = await gateToken(env, job.repo);

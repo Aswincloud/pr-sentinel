@@ -50,7 +50,8 @@ Secrets (Worker secrets only): `WEBHOOK_SECRET`, `SLACK_WEBHOOK_URL`,
 `APP_PRIVATE_KEY` (PKCS#8, same App as token-broker), `LITELLM_KEY` (optional;
 without it only Workers AI reviews). Org webhook:
 `https://pr-sentinel.aswincloud.com/webhook`, content type JSON, events
-**Pull requests** + **Pushes**, secret = `WEBHOOK_SECRET`.
+**Pull requests** + **Pushes** + **Pull request reviews** (the merge gate reacts to
+approvals), secret = `WEBHOOK_SECRET`. Our hook sends all events.
 
 ## Org security events (`src/audit.ts`)
 
@@ -88,7 +89,7 @@ A PR is **blocked** when any of these is true:
   Workers AI fallback can alert but never clear a merge;
 - it touches files that decide what runs or who reviews: workflows and actions,
   CODEOWNERS, Dependabot config, `.npmrc` and similar, git hooks, agent config.
-  Real Dependabot version bumps (every commit signed by Dependabot, only
+  Real Dependabot version bumps (every commit made and signed by GitHub, only
   versions changed) are exempt from this one.
 
 The check is only posted for PRs into the default branch, and always judges the

@@ -18,6 +18,8 @@ export interface ChangedFile {
   patch?: string; // unified diff; absent for binary / very large files
   previous_filename?: string; // renames only
   changes?: number; // changed line count; 0 for binary files
+  sha?: string; // blob id after the change
+  identical?: boolean; // set by us: a rename whose blob is unchanged
 }
 
 /** Added lines only (what the change introduces), without the leading "+". */
