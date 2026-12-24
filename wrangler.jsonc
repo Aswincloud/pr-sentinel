@@ -15,7 +15,18 @@
     "APP_ID": "1597322",
     "APP_INSTALLATION_ID": "119111837",
     "LITELLM_BASE_URL": "https://litellm.aswincloud.com",
-    "CLAUDE_MODEL": "claude-opus-latest"
+    "CLAUDE_MODEL": "claude-opus-latest",
+    // Merge gate (src/gate.ts). Off until GATE_APP_ID, GATE_INSTALLATION_ID and
+    // the GATE_APP_PRIVATE_KEY secret are set. "report" never blocks a PR.
+    "GATE_MODE": "report",
+    "GATE_APPROVERS": "Aswin-coder"
+  },
+  "queues": {
+    "producers": [{ "binding": "GATE_QUEUE", "queue": "pr-gate" }],
+    // One PR per invocation. A verdict comes after MAX_ATTEMPTS (src/worker.ts); the
+    // remaining retries, 15 min apart, cover a GitHub outage of about 6 hours.
+    "consumers": [{ "queue": "pr-gate", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 30, "max_concurrency": 5 }]
   }
-  // Secrets (wrangler secret put, never here): WEBHOOK_SECRET, SLACK_WEBHOOK_URL, APP_PRIVATE_KEY, LITELLM_KEY.
+  // Secrets (wrangler secret put, never here): WEBHOOK_SECRET, SLACK_WEBHOOK_URL, APP_PRIVATE_KEY, LITELLM_KEY,
+  // GATE_APP_PRIVATE_KEY.
 }

@@ -10,17 +10,20 @@
 import { verifySignature } from "./webhook.ts";
 import { isVersionOnlyChange, matchKnownAutomation, scanBranch, scanFiles, scanMessages, worst, type ChangedFile, type Finding } from "./rules.ts";
 import type { AiBinding, AiVerdict } from "./ai.ts";
-import { reviewDiff, type ClaudeEnv } from "./claude.ts";
+import { GATE_REVIEW, reviewDiff, type ClaudeEnv, type ReviewOptions } from "./claude.ts";
+import {
+  conclude, decide, enforcing, findApproval, gateConfigured, gateJob, gateToken, isGenuineDependabot, isMergeQueuePush,
+  runMergeGroupJob, setCheck, summary, type GateEnv, type GateJob, type PrCommit,
+} from "./gate.ts";
 import { appJwt, importPkcs8, mintInstallationToken } from "./github.ts";
 import { AUDIT_EVENTS, auditSlackMessage, classifyAudit } from "./audit.ts";
 
-export interface Env {
+export interface Env extends GateEnv {
   WEBHOOK_SECRET: string;
   SLACK_WEBHOOK_URL: string;
   APP_PRIVATE_KEY: string;
   APP_ID: string;
   APP_INSTALLATION_ID: string;
-  ORG: string;
   AI: AiBinding;
   // Claude via LiteLLM over Workers VPC (claude.ts); Workers AI is the fallback.
   LITELLM_KEY?: string;
@@ -81,6 +84,23 @@ async function ghPages<T>(token: string, path: string, maxPages: number): Promis
 
 const isZeroSha = (s: unknown) => typeof s !== "string" || s === "" || /^0+$/.test(s);
 
+/** Files, commits and metadata of a PR as they are right now. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function loadPr(token: string, repoFull: string, pr: any): Promise<{ change: Change; commits: PrCommit[] }> {
+  const files = await ghPages<ChangedFile>(token, `/repos/${repoFull}/pulls/${pr.number}/files`, MAX_FILE_PAGES);
+  const commits = await ghPages<PrCommit>(token, `/repos/${repoFull}/pulls/${pr.number}/commits`, 3); // API stops at 250
+  const total = typeof pr.changed_files === "number" ? pr.changed_files : files.length;
+  const partial = total > files.length || files.length >= PAGE * MAX_FILE_PAGES
+    ? `only ${files.length} of ${Math.max(total, files.length)}${total > files.length ? "" : "+"} changed files could be scanned` : undefined;
+  return {
+    commits,
+    change: {
+      kind: "pull_request", repo: repoFull, title: `PR #${pr.number}: ${pr.title}`, url: pr.html_url,
+      actor: pr.user?.login ?? "?", ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...commits.map((c) => c.commit.message)], files, partial,
+    },
+  };
+}
+
 async function loadChange(env: Env, event: string, p: any): Promise<Change | null> {
   const repoFull: string = p.repository?.full_name ?? "";
   const repoName: string = p.repository?.name ?? "";
@@ -88,17 +108,7 @@ async function loadChange(env: Env, event: string, p: any): Promise<Change | nul
 
   if (event === "pull_request") {
     if (!["opened", "synchronize", "reopened", "ready_for_review"].includes(p.action)) return null;
-    const pr = p.pull_request;
-    const token = await readToken(env, repoName);
-    const files = await ghPages<ChangedFile>(token, `/repos/${repoFull}/pulls/${pr.number}/files`, MAX_FILE_PAGES);
-    const commits = await ghPages<{ commit: { message: string } }>(token, `/repos/${repoFull}/pulls/${pr.number}/commits`, 3); // API stops at 250
-    const total = typeof pr.changed_files === "number" ? pr.changed_files : files.length;
-    const partial = total > files.length || files.length >= PAGE * MAX_FILE_PAGES
-      ? `only ${files.length} of ${Math.max(total, files.length)}${total > files.length ? "" : "+"} changed files could be scanned` : undefined;
-    return {
-      kind: "pull_request", repo: repoFull, title: `PR #${pr.number}: ${pr.title}`, url: pr.html_url,
-      actor: pr.user?.login ?? "?", ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...commits.map((c) => c.commit.message)], files, partial,
-    };
+    return (await loadPr(await readToken(env, repoName), repoFull, p.pull_request)).change;
   }
 
   if (event === "push") {
@@ -107,7 +117,7 @@ async function loadChange(env: Env, event: string, p: any): Promise<Change | nul
     // Tags are scanned too: a tag can point at a commit that is on no branch,
     // and tag pushes commonly trigger release workflows that hold secrets.
     const isTag = ref.startsWith("refs/tags/");
-    if (!isTag && (!ref.startsWith("refs/heads/") || ref.startsWith("refs/heads/gh-readonly-queue/"))) return null;
+    if (!isTag && (!ref.startsWith("refs/heads/") || isMergeQueuePush(p))) return null;
     const token = await readToken(env, repoName);
     const defaultBranch: string = p.repository?.default_branch ?? "main";
     const toDefault = ref === `refs/heads/${defaultBranch}`;
@@ -207,7 +217,7 @@ async function postSlack(env: Env, message: unknown): Promise<number> {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await new Promise((res) => setTimeout(res, 1000 * 2 ** attempt));
     try {
-      const r = await fetch(env.SLACK_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      const r = await fetch(env.SLACK_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal: AbortSignal.timeout(10_000) });
       status = r.status;
       if (r.ok) return status;
       if (status !== 429 && status < 500) break;
@@ -232,13 +242,25 @@ async function process(env: Env, event: string, payload: any): Promise<void> {
   if (AUDIT_EVENTS.has(event)) return processAudit(env, event, payload);
   const c = await loadChange(env, event, payload);
   if (!c) return;
+  await report(env, c, await analyze(env, c));
+}
+
+interface Analysis { findings: Finding[]; ai: AiVerdict | null; aiModel: string | null }
+
+/** Rules first, then the AI review, which can only add findings. */
+async function analyze(env: Env, c: Change, opts: ReviewOptions = {}): Promise<Analysis> {
   const findings = [...scanFiles(c.files), ...scanMessages(c.messages), ...scanBranch(c.ref), ...directPushFindings(c)];
   // We could not see the whole change: say so instead of implying it is clean.
   if (c.partial) findings.push({ rule: "partial-scan", severity: "medium", file: "(diff)", detail: c.partial });
   let ai: AiVerdict | null = null;
   let aiModel: string | null = null;
-  if (c.files.length) ({ verdict: ai, model: aiModel } = await reviewDiff(env, c.title, buildDiff(c.files)));
+  if (c.files.length) ({ verdict: ai, model: aiModel } = await reviewDiff(env, c.title, buildDiff(c.files), undefined, opts));
   if (ai && ai.risk !== "low") findings.push({ rule: "ai-flag", severity: ai.risk, file: "(diff)", detail: ai.reason });
+  return { findings, ai, aiModel };
+}
+
+/** Log the scan and alert Slack when it found something. */
+async function report(env: Env, c: Change, { findings, ai, aiModel }: Analysis): Promise<void> {
   let level = worst(findings);
   // Quiet genuine Dependabot version bumps: real dependabot[bot] author (GitHub's
   // user.login, not a branch name), version-only diff, no high finding, AI not
@@ -282,6 +304,135 @@ async function run(env: Env, event: string, payload: unknown): Promise<void> {
   }
 }
 
+// ---- Merge gate (gate.ts) -----------------------------------------------------
+
+/**
+ * Tries before a job gets a "could not scan" verdict. The queue allows more
+ * (max_retries in wrangler.jsonc): those are only used when even that verdict
+ * could not be written, so a long GitHub outage doesn't leave a check hanging.
+ */
+export const MAX_ATTEMPTS = 5;
+/** 30 s, 1, 2, 4 min; then every 15 min. */
+export const retryDelay = (attempt: number): number => (attempt < MAX_ATTEMPTS ? 30 * 2 ** (attempt - 1) : 900);
+
+/**
+ * What `sha` would bring into the default branch. Compares two fixed points
+ * instead of reading the PR's file list, which follows the PR's current head
+ * and base and so could be switched under us while we read it.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function loadCommit(token: string, repoFull: string, pr: any, sha: string): Promise<{ change: Change; commits: PrCommit[] }> {
+  const cmp = await gh<{ files?: ChangedFile[]; commits: PrCommit[]; total_commits: number; merge_base_commit: { sha: string } }>(
+    token, `/repos/${repoFull}/compare/${encodeURIComponent(pr.base.repo.default_branch)}...${sha}?per_page=${PAGE}`);
+  const files = cmp.files ?? [];
+  const renames = files.filter((f) => f.status === "renamed" && f.patch === undefined && f.previous_filename);
+  if (renames.length) {
+    const tree = await gh<{ tree: { path: string; sha: string }[] }>(token, `/repos/${repoFull}/git/trees/${cmp.merge_base_commit.sha}?recursive=1`);
+    const before = new Map(tree.tree.map((t) => [t.path, t.sha]));
+    for (const f of renames) f.identical = f.sha !== undefined && before.get(f.previous_filename!) === f.sha;
+  }
+  const gaps = [
+    ...(files.length >= COMPARE_FILE_CAP ? [`only the first ${files.length} changed files could be scanned`] : []),
+    ...(cmp.total_commits > cmp.commits.length ? [`only ${cmp.commits.length} of ${cmp.total_commits} commits could be read`] : []),
+  ];
+  return {
+    commits: cmp.commits,
+    change: {
+      kind: "pull_request", repo: repoFull, title: `PR #${pr.number}: ${pr.title}`, url: pr.html_url, actor: pr.user?.login ?? "?",
+      ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...cmp.commits.map((c) => c.commit.message)], files, partial: gaps.join("; ") || undefined,
+    },
+  };
+}
+
+export async function runPrJob(env: Env, job: Extract<GateJob, { type: "pr" }>, attempt: number): Promise<void> {
+  const lastAttempt = attempt >= MAX_ATTEMPTS;
+  const token = await gateToken(env, job.repo);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pr = await gh<any>(token, `/repos/${job.repo}/pulls/${job.number}`);
+  // Closed, or pushed to since: the newer head has its own job.
+  if (pr.state !== "open" || pr.head.sha !== job.sha) return;
+  // Not headed for the default branch: alert only, never post a check, because
+  // the check would also count for any other PR with the same commit.
+  if (pr.base.ref !== pr.base.repo.default_branch) {
+    if (job.rescan) return;
+    const { change } = await loadPr(token, job.repo, pr);
+    return report(env, change, await analyze(env, change));
+  }
+  const author = String(pr.user?.login ?? "?");
+  const approval = () => findApproval(env, token, job.repo, job.number, author, job.sha);
+
+  if (job.rescan) {
+    const by = await approval();
+    if (by) {
+      await setCheck(env, token, job.repo, job.sha, { status: "completed", conclusion: "success", title: `Approved by ${by}`, summary: "Released by an approval of this exact commit. A new push needs a new approval." });
+      console.log(JSON.stringify({ event: "gate", repo: job.repo, pr: job.number, conclusion: "success", approved_by: by }));
+      // Withdrawn in the meantime? Then this success is stale: scan again.
+      if ((await approval()) === by) return;
+    }
+  }
+
+  await setCheck(env, token, job.repo, job.sha, { status: "in_progress" });
+  const { change, commits } = await loadCommit(token, job.repo, pr, job.sha);
+
+  const a = await analyze(env, change, GATE_REVIEW);
+  // Claude down or over budget: try again later before giving a verdict. What
+  // the rules found can't wait that long, so alert on it now.
+  if (change.files.length && !a.aiModel?.startsWith("claude") && !lastAttempt) {
+    if (!job.rescan && attempt === 1 && a.findings.length) await report(env, change, a);
+    throw new Error("Claude unavailable");
+  }
+
+  const decision = decide({ repo: job.repo, files: change.files, ...a, genuineDependabot: isGenuineDependabot(author, commits, change.files) });
+  // An approval can be given or withdrawn while we decide, and another job for
+  // this commit may be writing too. Whoever writes last re-reads the approval
+  // afterwards and corrects itself, so the final check matches the final state.
+  for (let round = 0; round < 5; round++) {
+    const approvedBy = decision.blocked ? await approval() : null;
+    const { conclusion, title } = conclude(decision, approvedBy, enforcing(env));
+    await setCheck(env, token, job.repo, job.sha, { status: "completed", conclusion, title, summary: summary(decision, a.ai, approvedBy, env) });
+    console.log(JSON.stringify({ event: "gate", repo: job.repo, pr: job.number, author, mode: enforcing(env) ? "enforce" : "report", blocked: decision.blocked, conclusion, approved_by: approvedBy, reasons: decision.reasons.map((r) => r.split(":")[0]), ai: a.ai?.risk ?? null, ai_model: a.aiModel }));
+    if (!decision.blocked || (await approval()) === approvedBy) break;
+  }
+  if (!job.rescan) await report(env, change, a);
+}
+
+/** Out of retries: leave a verdict, never a check that hangs or looks clean. */
+async function giveUp(env: Env, job: GateJob, attempt: number, reason: string): Promise<void> {
+  // Slack must not hold up the check, and says it once.
+  const alert = job.type === "pr" && attempt === MAX_ATTEMPTS
+    ? postSlack(env, scanFailedMessage("pull_request", { repository: { full_name: job.repo }, pull_request: { number: job.number, html_url: `https://github.com/${job.repo}/pull/${job.number}` } }, reason))
+    : null;
+  try {
+    const token = await gateToken(env, job.repo);
+    await setCheck(env, token, job.repo, job.sha, {
+      status: "completed", conclusion: enforcing(env) ? "failure" : "neutral",
+      title: "Could not scan this change", summary: "The scan kept failing. Close and reopen the PR to try again, or have a gate approver approve it.",
+    });
+  } finally {
+    await alert;
+  }
+}
+
+export async function runGateJob(env: Env, job: GateJob, attempt: number): Promise<"ack" | "retry"> {
+  const lastAttempt = attempt >= MAX_ATTEMPTS;
+  try {
+    if (job.type === "pr") await runPrJob(env, job, attempt);
+    else await runMergeGroupJob(env, job, lastAttempt);
+    return "ack";
+  } catch (e) {
+    const reason = (e as Error)?.message ?? "unknown error";
+    console.log(JSON.stringify({ event: "gate_failed", type: job.type, repo: job.repo, attempt, reason }));
+    if (!lastAttempt) return "retry";
+    try {
+      await giveUp(env, job, attempt, reason);
+      return "ack";
+    } catch (e2) {
+      console.log(JSON.stringify({ event: "gate_give_up_failed", repo: job.repo, attempt, reason: (e2 as Error)?.message }));
+      return "retry";
+    }
+  }
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
@@ -295,8 +446,28 @@ export default {
     if (event === "ping") return new Response("pong");
     let payload: unknown;
     try { payload = JSON.parse(body); } catch { return new Response("bad json", { status: 400 }); }
+    // PRs go through the gate's queue: more time than waitUntil's 30 s, and
+    // retries. If enqueueing fails, run the job right here as its last attempt,
+    // so a withdrawn approval still takes effect and a PR still gets a verdict.
+    const job = gateConfigured(env) ? gateJob(env, event, payload) : null;
+    if (job) {
+      try {
+        await env.GATE_QUEUE!.send(job);
+        return new Response("queued", { status: 202 });
+      } catch (e) {
+        console.log(JSON.stringify({ event: "enqueue_failed", reason: (e as Error)?.message }));
+        ctx.waitUntil(runGateJob(env, job, MAX_ATTEMPTS));
+        return new Response("accepted", { status: 202 });
+      }
+    }
     // Acknowledge fast (GitHub times out at 10 s); scan in the background.
     ctx.waitUntil(run(env, event, payload));
     return new Response("accepted", { status: 202 });
   },
-} satisfies ExportedHandler<Env>;
+  async queue(batch: MessageBatch<GateJob>, env: Env): Promise<void> {
+    for (const m of batch.messages) {
+      if ((await runGateJob(env, m.body, m.attempts)) === "ack") m.ack();
+      else m.retry({ delaySeconds: retryDelay(m.attempts) });
+    }
+  },
+} satisfies ExportedHandler<Env, GateJob>;

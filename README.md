@@ -12,6 +12,8 @@ GitHub org webhook (pull_request, push) ──HMAC──▶ pr-sentinel Worker
 Slack #security-alerts
 ```
 
+Pull requests also get a check that can block the merge: see [Merge gate](#merge-gate).
+
 ## What it flags
 
 | Rule | Severity | Catches |
@@ -48,7 +50,8 @@ Secrets (Worker secrets only): `WEBHOOK_SECRET`, `SLACK_WEBHOOK_URL`,
 `APP_PRIVATE_KEY` (PKCS#8, same App as token-broker), `LITELLM_KEY` (optional;
 without it only Workers AI reviews). Org webhook:
 `https://pr-sentinel.aswincloud.com/webhook`, content type JSON, events
-**Pull requests** + **Pushes**, secret = `WEBHOOK_SECRET`.
+**Pull requests** + **Pushes** + **Pull request reviews** (the merge gate reacts to
+approvals), secret = `WEBHOOK_SECRET`. Our hook sends all events.
 
 ## Org security events (`src/audit.ts`)
 
@@ -67,7 +70,54 @@ HIGH and MEDIUM go to Slack; info-level events are only logged.
 | medium | members, collaborators and teams added or removed; repo created public, renamed, archived or made private; rulesets edited by a human; fine-grained PAT requests; org blocks |
 | info (log only) | private repo created; rulesets edited by our own bots; secret alert resolved; deploy key removed |
 
+## Merge gate
+
+For pull requests the scan also posts a GitHub check, **`pr-sentinel`**, so branch
+rules can stop a suspicious PR from merging. The aim: someone holding a stolen
+token can open a PR, but can't merge it.
+
+```
+PR opened / pushed ─▶ Queue pr-gate ─▶ rules + Claude (medium effort) ─▶ check on the head commit
+approval by a gate approver ─▶ check turns green for that exact commit
+merge queue ─▶ the PR's result is carried over to the queue's commit
+```
+
+A PR is **blocked** when any of these is true:
+
+- a rule above, or Claude, flagged it at medium or higher (a refusal counts);
+- Claude could not review it: down, over budget, too large, or a binary file. The
+  Workers AI fallback can alert but never clear a merge;
+- it touches files that decide what runs or who reviews: workflows and actions,
+  CODEOWNERS, Dependabot config, `.npmrc` and similar, git hooks, agent config.
+  Real Dependabot version bumps (every commit made and signed by GitHub, only
+  versions changed) are exempt from this one.
+
+The check is only posted for PRs into the default branch, and always judges the
+commit's diff against that branch. A check belongs to a commit, so a PR into some
+other branch must not be able to turn it green.
+
+A blocked PR is released when one of `GATE_APPROVERS` approves its **current**
+commit. A new push needs a new approval, and nobody can release their own PR.
+
+| Setting | Meaning |
+|---|---|
+| `GATE_MODE` | `report` (default): never blocks, posts a neutral check saying what would have happened. `enforce`: a blocked PR gets a failed check. |
+| `GATE_APPROVERS` | Comma-separated logins. Use an account that isn't signed in on any machine. |
+| `GATE_APP_ID`, `GATE_INSTALLATION_ID` | The App that posts the check (checks: write; contents, pull requests: read). The gate is off until these are set. |
+| `GATE_APP_PRIVATE_KEY` (secret) | That App's key, as downloaded from GitHub. |
+
+**The check only protects a branch if:**
+
+1. it is a *required* check pinned to the gate App, so nothing else can fake it;
+2. the everyday account can't bypass or edit the rules (not an org owner, not on
+   a bypass list);
+3. secrets that could do the same (App keys, PATs) aren't readable by a workflow
+   on an arbitrary branch.
+
+To scan a PR again, close and reopen it.
+
 ## Limits
 
-An alarm, not a lock: it alerts after the change exists. Pair it with branch
-rules and protected environments to *prevent* misuse.
+The AI can miss a subtle bug or a well-hidden backdoor; the gate raises the cost
+of an attack, it doesn't replace review. Pushes are only alerted on, after the
+fact: pair this with branch rules and protected environments.

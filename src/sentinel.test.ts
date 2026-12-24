@@ -560,11 +560,11 @@ test("e2e: tag pushes are scanned; a tag on a commit already in the default bran
   assert.equal(fine.slack.length, 0);
 });
 
-test("e2e: deleted refs and merge-queue branches are skipped without any API call", async (t) => {
+test("e2e: deleted refs and the merge queue bot's branches are skipped without any API call", async (t) => {
   const del = await deliver(t, "push", pushPayload({ deleted: true, after: "0".repeat(40) }), () => 500);
   assert.equal(del.requests.length + del.slack.length, 0);
   t.mock.restoreAll();
-  const mq = await deliver(t, "push", pushPayload({ ref: "refs/heads/gh-readonly-queue/main/pr-1-abc" }), () => 500);
+  const mq = await deliver(t, "push", pushPayload({ ref: `refs/heads/gh-readonly-queue/main/pr-1-${"a".repeat(40)}`, sender: { login: "github-merge-queue[bot]" } }), () => 500);
   assert.equal(mq.requests.length + mq.slack.length, 0);
 });
 
