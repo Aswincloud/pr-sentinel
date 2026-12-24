@@ -309,13 +309,42 @@ async function run(env: Env, event: string, payload: unknown): Promise<void> {
 /** Deliveries per job, including the first: max_retries + 1 in wrangler.jsonc. */
 export const MAX_ATTEMPTS = 5;
 
+/**
+ * What `sha` would bring into the default branch. Compares two fixed points
+ * instead of reading the PR's file list, which follows the PR's current head
+ * and base and so could be switched under us while we read it.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function loadCommit(token: string, repoFull: string, pr: any, sha: string): Promise<{ change: Change; commits: PrCommit[] }> {
+  const cmp = await gh<{ files?: ChangedFile[]; commits: PrCommit[]; total_commits: number }>(
+    token, `/repos/${repoFull}/compare/${encodeURIComponent(pr.base.repo.default_branch)}...${sha}?per_page=${PAGE}`);
+  const files = cmp.files ?? [];
+  const gaps = [
+    ...(files.length >= COMPARE_FILE_CAP ? [`only the first ${files.length} changed files could be scanned`] : []),
+    ...(cmp.total_commits > cmp.commits.length ? [`only ${cmp.commits.length} of ${cmp.total_commits} commits could be read`] : []),
+  ];
+  return {
+    commits: cmp.commits,
+    change: {
+      kind: "pull_request", repo: repoFull, title: `PR #${pr.number}: ${pr.title}`, url: pr.html_url, actor: pr.user?.login ?? "?",
+      ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...cmp.commits.map((c) => c.commit.message)], files, partial: gaps.join("; ") || undefined,
+    },
+  };
+}
+
 export async function runPrJob(env: Env, job: Extract<GateJob, { type: "pr" }>, lastAttempt: boolean): Promise<void> {
   const token = await gateToken(env, job.repo);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const load = () => gh<any>(token, `/repos/${job.repo}/pulls/${job.number}`);
-  const pr = await load();
+  const pr = await gh<any>(token, `/repos/${job.repo}/pulls/${job.number}`);
   // Closed, or pushed to since: the newer head has its own job.
   if (pr.state !== "open" || pr.head.sha !== job.sha) return;
+  // Not headed for the default branch: alert only, never post a check, because
+  // the check would also count for any other PR with the same commit.
+  if (pr.base.ref !== pr.base.repo.default_branch) {
+    if (job.rescan) return;
+    const { change } = await loadPr(token, job.repo, pr);
+    return report(env, change, await analyze(env, change));
+  }
   const author = String(pr.user?.login ?? "?");
   const approval = () => findApproval(env, token, job.repo, job.number, author, job.sha);
 
@@ -329,10 +358,7 @@ export async function runPrJob(env: Env, job: Extract<GateJob, { type: "pr" }>, 
   }
 
   await setCheck(env, token, job.repo, job.sha, { status: "in_progress" });
-  const { change, commits } = await loadPr(token, job.repo, pr);
-  // The files endpoint shows the PR's CURRENT head. If someone pushed while we
-  // were reading, we may have scanned other code than the commit we report on.
-  if ((await load()).head.sha !== job.sha) return;
+  const { change, commits } = await loadCommit(token, job.repo, pr, job.sha);
 
   const a = await analyze(env, change, GATE_REVIEW);
   // Claude down or over budget: try again later before giving a verdict.

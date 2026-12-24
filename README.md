@@ -91,6 +91,10 @@ A PR is **blocked** when any of these is true:
   Real Dependabot version bumps (every commit signed by Dependabot, only
   versions changed) are exempt from this one.
 
+The check is only posted for PRs into the default branch, and always judges the
+commit's diff against that branch. A check belongs to a commit, so a PR into some
+other branch must not be able to turn it green.
+
 A blocked PR is released when one of `GATE_APPROVERS` approves its **current**
 commit. A new push needs a new approval, and nobody can release their own PR.
 

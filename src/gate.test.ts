@@ -118,6 +118,8 @@ const repository = { full_name: "Aswincloud/app", name: "app" };
 test("gate: which deliveries become jobs", () => {
   const pull_request = { number: 7, state: "open", head: { sha: SHA } };
   assert.deepEqual(gateJob(genv, "pull_request", { action: "synchronize", repository, pull_request }), { type: "pr", repo: "Aswincloud/app", number: 7, sha: SHA });
+  assert.equal(gateJob(genv, "pull_request", { action: "edited", changes: { base: { ref: { from: "x" } } }, repository, pull_request })?.type, "pr"); // retargeted
+  assert.equal(gateJob(genv, "pull_request", { action: "edited", changes: { title: {} }, repository, pull_request }), null);
   assert.equal(gateJob(genv, "pull_request", { action: "closed", repository, pull_request }), null);
   assert.equal(gateJob(genv, "pull_request", { action: "opened", repository: { full_name: "Evil/app" }, pull_request }), null);
   assert.equal((gateJob(genv, "pull_request_review", { action: "submitted", repository, pull_request, review: { user: { login: "aswin-coder" } } }) as { rescan?: boolean }).rescan, true);
@@ -143,7 +145,7 @@ const PEM = `-----BEGIN PRIVATE KEY-----\n${Buffer.from(await crypto.subtle.expo
 const GATE_APP = 777;
 
 interface World {
-  heads?: string[]; state?: string; author?: string; files?: ChangedFile[]; reviews?: unknown[];
+  head?: string; base?: string; state?: string; totalCommits?: number; author?: string; files?: ChangedFile[]; reviews?: unknown[];
   checks?: Record<string, { id: number; status: string; conclusion: string | null; app: { id: number } }[]>;
   claude?: { risk: string; reason: string } | "down" | "refusal"; githubDown?: boolean;
 }
@@ -152,8 +154,7 @@ interface World {
 async function play(w: World, opts: { mode?: string; attempt?: number; job?: Parameters<typeof runGateJob>[1] } = {}) {
   const checks: Record<string, { id: number; status: string; conclusion: string | null; app: { id: number }; title?: string }[]> = structuredClone(w.checks ?? {});
   const slack: string[] = [];
-  let id = 1000, loads = 0, asked = 0;
-  const heads = w.heads ?? [SHA];
+  let id = 1000, asked = 0;
   const json = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
   const real = globalThis.fetch;
   const github = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -170,9 +171,12 @@ async function play(w: World, opts: { mode?: string; attempt?: number; job?: Par
     const path = url.replace("https://api.github.com", "");
     if (path.endsWith("/access_tokens")) return json({ token: "t", expires_at: "", permissions: {} });
     if (w.githubDown && path.includes("/pulls/")) return json({}, 502);
-    if (/\/pulls\/7$/.test(path)) return json({ number: 7, title: "a change", state: w.state ?? "open", html_url: "https://github.com/Aswincloud/app/pull/7", changed_files: (w.files ?? base.files).length, user: { login: w.author ?? "Aswinmcw" }, head: { sha: heads[Math.min(loads++, heads.length - 1)], ref: "feature" } });
-    if (path.includes("/pulls/7/files")) return json(w.files ?? base.files);
-    if (path.includes("/pulls/7/commits")) return json([{ author: { login: "Aswinmcw" }, commit: { message: "feat: x", verification: { verified: true } } }]);
+    if (/\/pulls\/7$/.test(path)) return json({ number: 7, title: "a change", state: w.state ?? "open", html_url: "https://github.com/Aswincloud/app/pull/7", changed_files: (w.files ?? base.files).length, user: { login: w.author ?? "Aswinmcw" }, head: { sha: w.head ?? SHA, ref: "feature" }, base: { ref: w.base ?? "main", repo: { default_branch: "main" } } });
+    const commits = [{ author: { login: "Aswinmcw" }, commit: { message: "feat: x", verification: { verified: true } } }];
+    if (path.startsWith(`/repos/Aswincloud/app/compare/main...${SHA}`)) return json({ files: w.files ?? base.files, commits, total_commits: w.totalCommits ?? 1 });
+    // The PR's own file list, i.e. against its own base: empty for a PR into a branch that already has the change.
+    if (path.includes("/pulls/7/files")) return json([]);
+    if (path.includes("/pulls/7/commits")) return json(commits);
     if (path.includes("/pulls/7/reviews")) return json(w.reviews ?? []);
     const list = /\/commits\/([0-9a-f]{40})\/check-runs/.exec(path);
     if (list) return json({ check_runs: checks[list[1]!] ?? [] });
@@ -254,11 +258,31 @@ test("job: an approval review releases without another AI call or alert", async 
   assert.equal(r.asked, 0);
 });
 
-test("job: a push while scanning never produces a verdict for the old commit", async () => {
-  const r = await play({ heads: [SHA, OLD] });
-  assert.equal(r.last(SHA)?.conclusion, null);
-  assert.equal(r.asked, 0);
-  assert.equal((await play({ heads: [OLD] })).checks[SHA], undefined); // already stale
+test("job: a delivery for a commit that is no longer the head does nothing", async () => {
+  assert.equal((await play({ head: OLD })).checks[SHA], undefined);
+  assert.equal((await play({ state: "closed" })).checks[SHA], undefined);
+});
+
+test("job: a second PR with the same commit into another branch can't turn the check green", async () => {
+  const blocked = { [SHA]: [{ id: 5, status: "completed", conclusion: "failure", app: { id: GATE_APP } }] };
+  const w: World = { base: "evil-base", checks: blocked, claude: { risk: "low", reason: "nothing here" }, reviews: [rv("Aswin-coder", "APPROVED")] };
+  for (const rescan of [false, true]) {
+    const r = await play(w, { job: { type: "pr", repo: "Aswincloud/app", number: 7, sha: SHA, rescan } });
+    assert.equal(r.outcome, "ack");
+    assert.equal(r.checks[SHA]!.length, 1);
+    assert.equal(r.last(SHA)?.conclusion, "failure");
+  }
+});
+
+test("job: judges the diff against the default branch, not the PR's own file list", async () => {
+  // The fake PR file list is empty; the compare against main has the workflow change.
+  const r = await play({ files: [src(".github/workflows/ci.yml")] });
+  assert.equal(r.last(SHA)?.conclusion, "failure");
+});
+
+test("job: too many files or commits to read is blocked", async () => {
+  assert.equal((await play({ files: Array.from({ length: 300 }, (_, i) => src(`src/${i}.ts`)) })).last(SHA)?.conclusion, "failure");
+  assert.equal((await play({ totalCommits: 150 })).last(SHA)?.conclusion, "failure");
 });
 
 const mg = { type: "merge_group" as const, repo: "Aswincloud/app", sha: GROUP, ref: `refs/heads/gh-readonly-queue/main/pr-7-${OLD}` };

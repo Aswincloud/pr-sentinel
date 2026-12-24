@@ -4,6 +4,10 @@
 //
 // - The check is posted by its own App (GATE_APP_ID). Require it pinned to that
 //   App: a user token or another App cannot create a passing one.
+// - A check belongs to a COMMIT, not a PR. So only PRs into the default branch
+//   get one, always judged on that commit's diff against the default branch.
+//   Otherwise a second PR with the same commit, into a branch that already has
+//   the bad code, would look clean and turn the first PR's check green.
 // - It fails closed. Anything we could not scan, or that Claude refused or was
 //   unavailable for, is "blocked", never "clean".
 // - A blocked PR is released by an approval of its CURRENT head commit from one
@@ -46,7 +50,9 @@ export const approvers = (env: GateEnv): string[] =>
 export function gateJob(env: GateEnv, event: string, p: any): GateJob | null {
   const repo: string = p?.repository?.full_name ?? "";
   if (!repo.startsWith(`${env.ORG}/`)) return null;
-  if (event === "pull_request" && ["opened", "synchronize", "reopened", "ready_for_review"].includes(p.action)) {
+  // "edited" matters when it moves the PR to another base branch.
+  if (event === "pull_request" && (["opened", "synchronize", "reopened", "ready_for_review"].includes(p.action)
+    || (p.action === "edited" && p.changes?.base))) {
     return { type: "pr", repo, number: p.pull_request.number, sha: p.pull_request.head.sha };
   }
   if (event === "pull_request_review" && ["submitted", "dismissed"].includes(p.action)
