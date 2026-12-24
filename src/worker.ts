@@ -350,10 +350,14 @@ export async function runPrJob(env: Env, job: Extract<GateJob, { type: "pr" }>, 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const pr = await gh<any>(token, `/repos/${job.repo}/pulls/${job.number}`);
   // Closed, or pushed to since: the newer head has its own job.
-  if (pr.state !== "open" || pr.head.sha !== job.sha) return;
+  if (pr.state !== "open" || pr.head.sha !== job.sha) {
+    console.log(JSON.stringify({ event: "gate_skipped", repo: job.repo, pr: job.number, sha: job.sha, state: pr.state, head: pr.head.sha }));
+    return;
+  }
   // Not headed for the default branch: alert only, never post a check, because
   // the check would also count for any other PR with the same commit.
   if (pr.base.ref !== pr.base.repo.default_branch) {
+    console.log(JSON.stringify({ event: "gate_no_check", repo: job.repo, pr: job.number, base: pr.base.ref }));
     if (job.rescan) return;
     const { change } = await loadPr(token, job.repo, pr);
     return report(env, change, await analyze(env, change));
@@ -453,6 +457,7 @@ export default {
     if (job) {
       try {
         await env.GATE_QUEUE!.send(job);
+        console.log(JSON.stringify({ event: "gate_queued", ...job, action: (payload as { action?: string }).action }));
         return new Response("queued", { status: 202 });
       } catch (e) {
         console.log(JSON.stringify({ event: "enqueue_failed", reason: (e as Error)?.message }));
