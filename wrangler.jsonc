@@ -16,8 +16,10 @@
     "APP_INSTALLATION_ID": "119111837",
     "LITELLM_BASE_URL": "https://litellm.aswincloud.com",
     "CLAUDE_MODEL": "claude-opus-latest",
-    // Merge gate (src/gate.ts). Off until GATE_APP_ID, GATE_INSTALLATION_ID and
-    // the GATE_APP_PRIVATE_KEY secret are set. "report" never blocks a PR.
+    // Merge gate (src/gate.ts), posted by the aswincloud-gate App. "report" never
+    // blocks a PR; "enforce" does. Remove the App IDs to switch the gate off.
+    "GATE_APP_ID": "6377807",
+    "GATE_INSTALLATION_ID": "196950358",
     "GATE_MODE": "report",
     "GATE_APPROVERS": "Aswin-coder"
   },
