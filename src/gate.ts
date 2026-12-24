@@ -1,0 +1,273 @@
+// The merge gate: turns a pr-sentinel scan into a GitHub check ("pr-sentinel")
+// that branch rules can require, so a stolen token can open a PR but not merge
+// suspicious code.
+//
+// - The check is posted by its own App (GATE_APP_ID). Require it pinned to that
+//   App: a user token or another App cannot create a passing one.
+// - It fails closed. Anything we could not scan, or that Claude refused or was
+//   unavailable for, is "blocked", never "clean".
+// - A blocked PR is released by an approval of its CURRENT head commit from one
+//   of GATE_APPROVERS (a second account that is never logged in on a machine).
+// - GATE_MODE "report" (default) never blocks: it posts a neutral check that
+//   says what would have happened. Only the exact value "enforce" blocks.
+import type { ChangedFile, Finding } from "./rules.ts";
+import { isVersionOnlyChange } from "./rules.ts";
+import type { AiVerdict } from "./ai.ts";
+import { appJwt, importPkcs8, mintInstallationToken } from "./github.ts";
+
+export const CHECK_NAME = "pr-sentinel";
+const API = "https://api.github.com";
+const UA = "aswincloud-pr-sentinel";
+
+export interface GateEnv {
+  ORG: string;
+  GATE_APP_ID?: string;
+  GATE_INSTALLATION_ID?: string;
+  GATE_APP_PRIVATE_KEY?: string;
+  GATE_MODE?: string;
+  /** Comma-separated logins whose approval releases a blocked PR. */
+  GATE_APPROVERS?: string;
+  GATE_QUEUE?: { send(message: GateJob): Promise<unknown> };
+}
+
+export type GateJob =
+  /** rescan: triggered by a review, so don't alert Slack a second time. */
+  | { type: "pr"; repo: string; number: number; sha: string; rescan?: boolean }
+  | { type: "merge_group"; repo: string; sha: string; ref: string };
+
+export const gateConfigured = (env: GateEnv): boolean =>
+  Boolean(env.GATE_APP_ID && env.GATE_INSTALLATION_ID && env.GATE_APP_PRIVATE_KEY && env.GATE_QUEUE);
+export const enforcing = (env: GateEnv): boolean => env.GATE_MODE === "enforce";
+export const approvers = (env: GateEnv): string[] =>
+  (env.GATE_APPROVERS ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+/** The queue job for a webhook delivery, or null when the gate has nothing to do. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function gateJob(env: GateEnv, event: string, p: any): GateJob | null {
+  const repo: string = p?.repository?.full_name ?? "";
+  if (!repo.startsWith(`${env.ORG}/`)) return null;
+  if (event === "pull_request" && ["opened", "synchronize", "reopened", "ready_for_review"].includes(p.action)) {
+    return { type: "pr", repo, number: p.pull_request.number, sha: p.pull_request.head.sha };
+  }
+  if (event === "pull_request_review" && ["submitted", "dismissed"].includes(p.action)
+    && p.pull_request?.state === "open" && approvers(env).includes(String(p.review?.user?.login ?? "").toLowerCase())) {
+    return { type: "pr", repo, number: p.pull_request.number, sha: p.pull_request.head.sha, rescan: true };
+  }
+  if (event === "merge_group" && p.action === "checks_requested") {
+    return { type: "merge_group", repo, sha: p.merge_group.head_sha, ref: p.merge_group.head_ref };
+  }
+  return null;
+}
+
+/** PR number from a merge-queue branch: refs/heads/gh-readonly-queue/<base>/pr-<n>-<sha>. */
+export function mergeGroupPr(ref: string): number | null {
+  const m = /^refs\/heads\/gh-readonly-queue\/.+\/pr-(\d+)-[0-9a-f]{40}$/.exec(ref);
+  return m ? Number(m[1]) : null;
+}
+
+// ---- Decision ---------------------------------------------------------------
+
+// Files that change what CI, installs or coding agents execute, or who must
+// review. An AI can be talked round, so these always need a person.
+const SENSITIVE: [RegExp, string][] = [
+  [/^\.github\/(workflows|actions)\//, "CI workflow or action"],
+  [/^(\.github\/|docs\/)?CODEOWNERS$/, "CODEOWNERS"],
+  [/^\.github\/dependabot\.ya?ml$/, "Dependabot config"],
+  [/(^|\/)(\.npmrc|\.yarnrc(\.yml)?|\.pnpmfile\.cjs|pip\.conf)$/, "package manager config"],
+  [/(^|\/)\.husky\//, "git hook"],
+  [/(^|\/)(\.claude\/|\.mcp\.json$|\.cursor\/|\.vscode\/tasks\.json$)/, "editor or agent config that can run commands"],
+];
+
+export function sensitiveFiles(files: ChangedFile[]): { file: string; why: string }[] {
+  const out: { file: string; why: string }[] = [];
+  for (const f of files) {
+    // A rename away from a sensitive path matters as much as one into it.
+    const names = [f.filename, f.previous_filename].filter((n): n is string => Boolean(n));
+    const hit = SENSITIVE.find(([re]) => names.some((n) => re.test(n)));
+    if (hit) out.push({ file: f.filename, why: hit[1] });
+  }
+  return out;
+}
+
+// Binary formats that can't run by themselves.
+const PASSIVE_BINARY = /\.(png|jpe?g|gif|webp|avif|ico|bmp|pdf|woff2?|ttf|otf|eot|mp[34]|webm|ogg|wav|stl|3mf)$/i;
+
+// Generated data too big for GitHub to diff, which nothing executes. Keep each
+// entry to one repo and to data files only.
+const BULK_DATA: { repo: string; files: RegExp }[] = [
+  { repo: "Aswincloud/ttnn-performance-dashboard", files: /^data\/(workflow|latest)\/[\w./-]+\.json$/ }, // daily perf results
+];
+
+/** Changed files whose content the API did not show us, so nothing reviewed it. */
+export function unreadableFiles(files: ChangedFile[], repo = ""): { file: string; why: string }[] {
+  return files.filter((f) => f.status !== "removed" && f.patch === undefined).flatMap((f) => {
+    if (BULK_DATA.some((d) => d.repo === repo && d.files.test(f.filename) && !f.filename.includes(".."))) return [];
+    if ((f.changes ?? 0) > 0) return [{ file: f.filename, why: "diff too large for GitHub to show" }];
+    if (f.status === "renamed" || PASSIVE_BINARY.test(f.filename)) return [];
+    return [{ file: f.filename, why: "binary or empty file, content not reviewable" }];
+  });
+}
+
+export interface PrCommit {
+  author?: { login?: string } | null;
+  commit: { message: string; verification?: { verified?: boolean } };
+}
+
+/**
+ * A real Dependabot bump: PR and every commit by dependabot[bot], each signed by
+ * GitHub (so nobody pushed onto its branch), and only versions changed.
+ */
+export function isGenuineDependabot(author: string, commits: PrCommit[], files: ChangedFile[]): boolean {
+  return author === "dependabot[bot]" && commits.length > 0
+    && commits.every((c) => c.author?.login === "dependabot[bot]" && c.commit.verification?.verified === true)
+    && isVersionOnlyChange(files);
+}
+
+export interface Decision { blocked: boolean; reasons: string[] }
+
+export function decide(input: {
+  repo?: string; files: ChangedFile[]; findings: Finding[]; ai: AiVerdict | null; aiModel: string | null; genuineDependabot: boolean;
+}): Decision {
+  const { repo, files, findings, ai, aiModel, genuineDependabot } = input;
+  const reasons: string[] = [];
+  // A genuine bump is allowed to touch workflow pins; nothing else is waived.
+  const waived = (rule: string) => genuineDependabot && rule === "workflow-changed";
+  for (const f of findings) if (!waived(f.rule)) reasons.push(`${f.rule} (${f.severity}): ${f.detail} [${f.file}]`);
+  if (!genuineDependabot) {
+    for (const s of sensitiveFiles(files)) {
+      if (!findings.some((f) => f.file === s.file)) reasons.push(`sensitive file, needs a person: ${s.why} [${s.file}]`);
+    }
+    for (const u of unreadableFiles(files, repo)) reasons.push(`could not be reviewed: ${u.why} [${u.file}]`);
+  }
+  if (files.length > 0) {
+    // The Workers AI fallback is fine for an alert but too weak to clear a merge.
+    if (!ai || !aiModel?.startsWith("claude")) reasons.push("Claude could not review this change");
+  }
+  return { blocked: reasons.length > 0, reasons };
+}
+
+export type Conclusion = "success" | "neutral" | "failure";
+
+export function conclude(d: Decision, approvedBy: string | null, enforce: boolean): { conclusion: Conclusion; title: string } {
+  if (!d.blocked) return { conclusion: "success", title: "Nothing suspicious found" };
+  if (approvedBy) return { conclusion: "success", title: `Approved by ${approvedBy}` };
+  return enforce
+    ? { conclusion: "failure", title: "Blocked: needs approval from a gate approver" }
+    : { conclusion: "neutral", title: "Report only: this would have been blocked" };
+}
+
+// Text from the PR ends up in the check's Markdown: keep it inside one code
+// span, bounded, so it can't add links, images or @mentions.
+const span = (s: string, n = 300) => {
+  const t = s.replace(/[`\r\n]+/g, " ").trim();
+  return `\`${t.length > n ? `${t.slice(0, n - 1)}…` : t}\``;
+};
+
+export function summary(d: Decision, ai: AiVerdict | null, approvedBy: string | null, env: GateEnv): string {
+  const lines: string[] = [];
+  if (d.blocked) {
+    lines.push("**Why:**", ...d.reasons.slice(0, 20).map((r) => `- ${span(r)}`));
+    if (d.reasons.length > 20) lines.push(`- and ${d.reasons.length - 20} more`);
+    lines.push("", approvedBy
+      ? "Released by an approval of this exact commit. A new push needs a new approval."
+      : `To release it, one of ${approvers(env).map((a) => span(a)).join(", ") || "(no approvers configured)"} approves the PR at its current commit.`);
+  }
+  if (ai) lines.push("", `**AI review:** ${ai.risk}. ${span(ai.reason)}`);
+  return lines.join("\n").trim() || "No files changed.";
+}
+
+// ---- GitHub -----------------------------------------------------------------
+
+export async function gateToken(env: GateEnv, repoFull: string): Promise<string> {
+  const jwt = await appJwt(env.GATE_APP_ID!, await importPkcs8(env.GATE_APP_PRIVATE_KEY!));
+  const t = await mintInstallationToken(jwt, env.GATE_INSTALLATION_ID!, [repoFull.split("/")[1]!], {
+    checks: "write", contents: "read", pull_requests: "read", metadata: "read",
+  });
+  return t.token;
+}
+
+async function api<T>(token: string, method: string, path: string, body?: unknown): Promise<T> {
+  const r = await fetch(`${API}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": UA,
+      "X-GitHub-Api-Version": "2022-11-28", ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  if (!r.ok) throw new Error(`GitHub ${method} ${path} -> ${r.status}`);
+  return (await r.json()) as T;
+}
+
+interface CheckRun { id: number; status: string; conclusion: string | null; app?: { id?: number } | null }
+
+/** Our own latest check run on a commit. Same-named runs by other Apps don't count. */
+export async function latestCheck(env: GateEnv, token: string, repo: string, sha: string): Promise<CheckRun | null> {
+  const r = await api<{ check_runs: CheckRun[] }>(token, "GET", `/repos/${repo}/commits/${sha}/check-runs?check_name=${CHECK_NAME}&filter=latest&per_page=100`);
+  const own = r.check_runs.filter((c) => String(c.app?.id ?? "") === env.GATE_APP_ID);
+  return own.sort((a, b) => b.id - a.id)[0] ?? null;
+}
+
+export async function setCheck(
+  env: GateEnv, token: string, repo: string, sha: string,
+  state: { status: "in_progress" } | { status: "completed"; conclusion: Conclusion; title: string; summary: string },
+): Promise<void> {
+  const existing = await latestCheck(env, token, repo, sha);
+  if (state.status === "in_progress" && existing?.status === "in_progress") return;
+  const body = state.status === "in_progress"
+    ? { status: "in_progress", output: { title: "Reviewing", summary: "Rules and AI review in progress." } }
+    : { status: "completed", conclusion: state.conclusion, output: { title: state.title.slice(0, 250), summary: state.summary.slice(0, 60_000) } };
+  // Finish our open run; never rewrite a completed one (that history is evidence).
+  if (existing && existing.status !== "completed") await api(token, "PATCH", `/repos/${repo}/check-runs/${existing.id}`, body);
+  else await api(token, "POST", `/repos/${repo}/check-runs`, { name: CHECK_NAME, head_sha: sha, ...body });
+}
+
+interface Review { state: string; commit_id: string | null; user: { login: string } | null }
+
+/** Login of a gate approver whose latest review approves exactly `sha`, or null. */
+export function approvalFor(reviews: Review[], allowed: string[], author: string, sha: string): string | null {
+  const latest = new Map<string, Review>();
+  for (const r of reviews) { // oldest first, as GitHub returns them
+    const who = r.user?.login.toLowerCase();
+    if (who && allowed.includes(who) && who !== author.toLowerCase() && r.state !== "COMMENTED" && r.state !== "PENDING") latest.set(who, r);
+  }
+  for (const r of latest.values()) if (r.state === "APPROVED" && r.commit_id === sha) return r.user!.login;
+  return null;
+}
+
+export async function findApproval(env: GateEnv, token: string, repo: string, number: number, author: string, sha: string): Promise<string | null> {
+  const allowed = approvers(env);
+  if (allowed.length === 0) return null;
+  const all: Review[] = [];
+  for (let page = 1; page <= 10; page++) {
+    const batch = await api<Review[]>(token, "GET", `/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`);
+    all.push(...batch);
+    if (batch.length < 100) break;
+  }
+  return approvalFor(all, allowed, author, sha);
+}
+
+/**
+ * The merge queue tests a new commit, and a required check must pass there too.
+ * It carries over the result of the queued PR's current head.
+ */
+export async function runMergeGroupJob(env: GateEnv, job: Extract<GateJob, { type: "merge_group" }>, lastAttempt: boolean): Promise<void> {
+  const token = await gateToken(env, job.repo);
+  const number = mergeGroupPr(job.ref);
+  let result: string | null = null;
+  if (number) {
+    const pr = await api<{ head: { sha: string } }>(token, "GET", `/repos/${job.repo}/pulls/${number}`);
+    const c = await latestCheck(env, token, job.repo, pr.head.sha);
+    result = c?.status === "completed" ? c.conclusion : null;
+    // Still scanning, or not started: wait for it instead of failing the queue.
+    if (!result && enforcing(env) && !lastAttempt) throw new Error(`PR #${number} has no finished ${CHECK_NAME} check yet`);
+  }
+  const passed = result === "success";
+  const conclusion: Conclusion = passed ? "success" : enforcing(env) ? "failure" : "neutral";
+  await setCheck(env, token, job.repo, job.sha, {
+    status: "completed", conclusion,
+    title: passed ? `PR #${number} passed` : `PR #${number ?? "?"} has no passing ${CHECK_NAME} check`,
+    summary: `Carried over from the head commit of PR #${number ?? "?"}: ${result ?? "no result"}.`,
+  });
+  console.log(JSON.stringify({ event: "gate_merge_group", repo: job.repo, pr: number, result, conclusion }));
+}

@@ -29,6 +29,33 @@ export const MAX_DIFF_CHARS = 200_000;
 // waitUntil work must finish ~30 s after the webhook is answered.
 export const TIMEOUT_MS = 20_000;
 
+/** The gate runs in a queue consumer, so it can afford a longer, deeper review. */
+export interface ReviewOptions {
+  timeoutMs?: number;
+  effort?: "low" | "medium" | "high";
+  maxTokens?: number;
+  /** Appended to the shared system prompt. */
+  extraSystem?: string;
+}
+
+export const GATE_REVIEW: ReviewOptions = {
+  timeoutMs: 180_000,
+  effort: "medium",
+  maxTokens: 16_000,
+  extraSystem: `This review decides whether the change may merge without a human looking at it.
+Assume the author's account may be stolen, whoever the author appears to be. Besides
+the attacks above, rate as at least medium:
+- backdoors: hardcoded credentials or bypasses, authentication, authorization,
+  signature or input checks removed or weakened, hidden admin access;
+- code that starts sending user data, environment values or tokens somewhere new;
+- a new dependency whose name imitates a popular package;
+- code whose real effect does not match the change title, comments or tests.
+Your knowledge of released versions is out of date: never raise the risk only because
+a version number is newer than you know, or jumps major versions.
+Ordinary work stays low: a feature that adds documented endpoints, calls to the
+project's own services, tests with fake credentials, refactors and docs.`,
+};
+
 const VERDICT_SCHEMA = {
   type: "object",
   properties: {
@@ -39,21 +66,22 @@ const VERDICT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-export function makeClient(env: ClaudeEnv): Anthropic | null {
+export function makeClient(env: ClaudeEnv, timeoutMs = TIMEOUT_MS): Anthropic | null {
   if (!env.LITELLM_KEY || !env.LITELLM_BASE_URL) return null;
   return new Anthropic({
     apiKey: env.LITELLM_KEY,
     baseURL: env.LITELLM_BASE_URL,
-    timeout: TIMEOUT_MS,
-    maxRetries: 0, // no time for retries inside waitUntil; Workers AI is the fallback
+    timeout: timeoutMs,
+    maxRetries: 0, // no time for retries inside waitUntil; the gate retries through its queue
     ...(env.LITELLM_VPC ? { fetch: (input: RequestInfo | URL, init?: RequestInit) => env.LITELLM_VPC!.fetch(input, init) } : {}),
   });
 }
 
 export type ClaudeResult = { verdict: AiVerdict } | { refused: string | null } | null;
 
-export async function claudeReview(env: ClaudeEnv, title: string, diff: string, client = makeClient(env)): Promise<ClaudeResult> {
+export async function claudeReview(env: ClaudeEnv, title: string, diff: string, client = makeClient(env), opts: ReviewOptions = {}): Promise<ClaudeResult> {
   if (!client) return null;
+  const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
   const clipped = diff.length > MAX_DIFF_CHARS ? `${diff.slice(0, MAX_DIFF_CHARS)}\n[... diff truncated: ${diff.length - MAX_DIFF_CHARS} more characters not shown ...]` : diff;
   let res: Anthropic.Message;
   // The SDK timeout stops at response headers; a gateway that stalls mid-body
@@ -61,16 +89,16 @@ export async function claudeReview(env: ClaudeEnv, title: string, diff: string, 
   const ac = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => { ac.abort(); reject(new Error(`timed out after ${TIMEOUT_MS} ms`)); }, TIMEOUT_MS);
+    timer = setTimeout(() => { ac.abort(); reject(new Error(`timed out after ${timeoutMs} ms`)); }, timeoutMs);
   });
   try {
     res = await Promise.race([deadline, client.messages.create({
       model: env.CLAUDE_MODEL || DEFAULT_MODEL,
-      max_tokens: 4000,
-      system: SYSTEM,
-      // Effort low: one-shot classification, inside a 20 s budget.
+      max_tokens: opts.maxTokens ?? 4000,
+      system: opts.extraSystem ? `${SYSTEM}\n\n${opts.extraSystem}` : SYSTEM,
+      // Effort low by default: one-shot classification, inside a 20 s budget.
       // output_config.format forces the {risk, reason} JSON shape.
-      output_config: { effort: "low", format: { type: "json_schema", schema: VERDICT_SCHEMA } },
+      output_config: { effort: opts.effort ?? "low", format: { type: "json_schema", schema: VERDICT_SCHEMA } },
       messages: [{ role: "user", content: userPrompt(title, clipped) }],
     } as Anthropic.MessageCreateParamsNonStreaming, { signal: ac.signal })]);
   } catch (e) {
@@ -99,8 +127,8 @@ export async function claudeReview(env: ClaudeEnv, title: string, diff: string, 
 
 const RANK = { low: 0, medium: 1, high: 2 } as const;
 
-export async function reviewDiff(env: ClaudeEnv & { AI: AiBinding }, title: string, diff: string, client = makeClient(env)): Promise<{ verdict: AiVerdict | null; model: string | null }> {
-  const r = await claudeReview(env, title, diff, client);
+export async function reviewDiff(env: ClaudeEnv & { AI: AiBinding }, title: string, diff: string, client?: Anthropic | null, opts: ReviewOptions = {}): Promise<{ verdict: AiVerdict | null; model: string | null }> {
+  const r = await claudeReview(env, title, diff, client === undefined ? makeClient(env, opts.timeoutMs) : client, opts);
   if (r && "verdict" in r) return { verdict: r.verdict, model: "claude" };
   let w = await aiReview(env.AI, title, diff);
   // Workers AI only sees the first WA_MAX_DIFF_CHARS: it can't call a longer diff clean.

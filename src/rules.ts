@@ -16,6 +16,8 @@ export interface ChangedFile {
   filename: string;
   status: string; // added | modified | removed | renamed
   patch?: string; // unified diff; absent for binary / very large files
+  previous_filename?: string; // renames only
+  changes?: number; // changed line count; 0 for binary files
 }
 
 /** Added lines only (what the change introduces), without the leading "+". */

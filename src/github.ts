@@ -1,9 +1,8 @@
 // Signs a GitHub App JWT with the private key and exchanges it for a
 // repository- and permission-scoped installation token (valid 1 hour).
 //
-// The private key arrives as PKCS#8 PEM ("BEGIN PRIVATE KEY"). GitHub hands
-// out PKCS#1 ("BEGIN RSA PRIVATE KEY"); convert once before storing it:
-//   openssl pkcs8 -topk8 -nocrypt -in app.pem -out app-pkcs8.pem
+// GitHub hands out PKCS#1 keys ("BEGIN RSA PRIVATE KEY"); WebCrypto only imports
+// PKCS#8, so PKCS#1 is wrapped on the fly. Either form can be stored as is.
 
 export type Access = "read" | "write";
 
@@ -14,12 +13,36 @@ const b64url = (bytes: Uint8Array): string =>
   btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const b64urlJson = (o: unknown) => b64url(new TextEncoder().encode(JSON.stringify(o)));
 
+function derLen(n: number): Uint8Array {
+  if (n < 0x80) return Uint8Array.of(n);
+  const out: number[] = [];
+  for (let v = n; v > 0; v >>= 8) out.unshift(v & 0xff);
+  return Uint8Array.of(0x80 | out.length, ...out);
+}
+
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+/** Wrap a PKCS#1 RSAPrivateKey (DER) in a PKCS#8 PrivateKeyInfo (DER). */
+export function pkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array {
+  // version INTEGER 0, AlgorithmIdentifier { rsaEncryption, NULL }
+  const head = Uint8Array.of(0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00);
+  const octet = concat(Uint8Array.of(0x04), derLen(pkcs1.length), pkcs1);
+  const body = concat(head, octet);
+  return concat(Uint8Array.of(0x30), derLen(body.length), body);
+}
+
+const pemBody = (pem: string, label: string) =>
+  Uint8Array.from(atob(pem.replace(new RegExp(`-----(BEGIN|END) ${label}-----`, "g"), "").replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+
 export async function importPkcs8(pem: string): Promise<CryptoKey> {
-  if (pem.includes("BEGIN RSA PRIVATE KEY")) {
-    throw new Error("APP_PRIVATE_KEY must be PKCS#8 (BEGIN PRIVATE KEY); convert with openssl pkcs8 -topk8 -nocrypt");
-  }
-  const body = pem.replace(/-----(BEGIN|END) PRIVATE KEY-----/g, "").replace(/\s+/g, "");
-  const der = Uint8Array.from(atob(body), (c) => c.charCodeAt(0));
+  const der = pem.includes("BEGIN RSA PRIVATE KEY")
+    ? pkcs1ToPkcs8(pemBody(pem, "RSA PRIVATE KEY"))
+    : pemBody(pem, "PRIVATE KEY");
   return crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
 }
 
