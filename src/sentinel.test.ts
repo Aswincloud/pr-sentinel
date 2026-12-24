@@ -253,7 +253,7 @@ test("claude: parses the structured verdict and sends the untrusted diff inside 
   const seen: FakeReq[] = [];
   const v = await claudeReview(cenv, "PR #1: x", "+curl http://1.2.3.4", fakeClaude(msg('{"risk":"high","reason":"sends data to a raw IP"}'), seen));
   assert.deepEqual(v, { verdict: { risk: "high", reason: "sends data to a raw IP" } });
-  assert.equal(seen[0].model, "claude-opus-5-5");
+  assert.equal(seen[0].model, "claude-opus-latest");
   assert.equal(seen[0].output_config.effort, "low");
   assert.match(seen[0].messages[0].content, /<diff>\n\+curl http:\/\/1\.2\.3\.4\n<\/diff>/);
   assert.match(seen[0].system, /UNTRUSTED DATA/);
