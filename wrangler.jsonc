@@ -15,7 +15,7 @@
     "APP_ID": "1597322",
     "APP_INSTALLATION_ID": "119111837",
     "LITELLM_BASE_URL": "https://litellm.aswincloud.com",
-    "CLAUDE_MODEL": "claude-opus-5-5"
+    "CLAUDE_MODEL": "claude-opus-5-6"
   }
   // Secrets (wrangler secret put, never here): WEBHOOK_SECRET, SLACK_WEBHOOK_URL, APP_PRIVATE_KEY, LITELLM_KEY.
 }
