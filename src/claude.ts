@@ -1,4 +1,4 @@
-// Primary AI review: Claude Opus 5.6 through the self-hosted LiteLLM gateway.
+// Primary AI review: Claude Opus (claude-opus-latest; Opus 5.6 as of 2026-12-24) through the self-hosted LiteLLM gateway.
 //
 // The gateway is not on the internet. The Worker reaches it through a Workers
 // VPC Service (binding LITELLM_VPC) over the existing Cloudflare Tunnel; the
@@ -22,7 +22,7 @@ export interface ClaudeEnv {
   CLAUDE_MODEL?: string;
 }
 
-export const DEFAULT_MODEL = "claude-opus-5-6";
+export const DEFAULT_MODEL = "claude-opus-latest";
 // ~50k tokens: whole diffs for nearly every change, at most ~$0.20 of input.
 // The old 24k-char cut let padding hide a payload; this is 8x larger.
 export const MAX_DIFF_CHARS = 200_000;
