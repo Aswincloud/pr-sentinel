@@ -369,7 +369,7 @@ test("worker: a person's push to a queue-named branch is scanned like any other"
     let work: Promise<unknown> = Promise.resolve();
     await worker.fetch(new Request("https://x/webhook", { method: "POST", body, headers: { "X-GitHub-Event": "push", "X-Hub-Signature-256": sig } }), env, { waitUntil(p: Promise<unknown>) { work = p; } } as unknown as ExecutionContext);
     await work;
-    return asked.some((u) => u.includes("api.github.com"));
+    return asked.some((u) => u.startsWith("https://api.github.com/"));
   };
   try {
     assert.equal(await send("github-merge-queue[bot]"), false);
