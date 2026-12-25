@@ -26,6 +26,7 @@ Pull requests also get a check that can block the merge: see [Merge gate](#merge
 | `force-push-default` | high | force push to the default branch |
 | `workflow-changed`, `pull-request-target`, `harden-runner-removed`, `hidden-script` | medium | anything touching CI (workflows and `action.yml` files) or adding hidden scripts, including by rename |
 | `shell-network-socket` | medium | bash's `/dev/tcp/…` or `/dev/udp/…` sockets to another host, the usual reverse shell (a port check on localhost is ignored) |
+| `hidden-unicode` | medium | bidirectional control characters (Trojan Source) or invisible Unicode tag characters in added lines, file names, titles or commit messages: text a reviewer cannot see but a compiler or the AI reads |
 | `lockfile-foreign-source` | medium | a JS lockfile entry that downloads from anywhere but the public npm/yarn registry (other host, git URL, tarball) |
 | `unscannable-file`, `partial-scan` | medium | a workflow / action / `package.json` whose diff GitHub did not return, an existing file renamed into one of those names (its content is not in the diff), or a change too large to fetch in full: reported, never treated as clean |
 | `direct-push-default` | medium | commit on the default branch not from a merged PR (except the App's README refresh). A `(#NN)` in the message only counts when GitHub confirms the commit belongs to a PR merged into that branch |

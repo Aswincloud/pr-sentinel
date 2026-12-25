@@ -72,6 +72,13 @@ const opensShellSocket = (text: string): boolean => {
   return false;
 };
 
+// Characters a reviewer cannot see but a compiler or a model reads: bidirectional
+// embeddings, overrides and isolates reorder what is displayed ("Trojan Source"),
+// and Unicode tag characters carry invisible ASCII, a way to slip instructions
+// to the AI review. Ordinary right-to-left text does not need either.
+const HIDDEN_UNICODE = /[\u202A-\u202E\u2066-\u2069]|[\u{E0000}-\u{E007F}]/u;
+export const hasHiddenUnicode = (text: string): boolean => HIDDEN_UNICODE.test(text);
+
 // ---- Lockfiles ------------------------------------------------------------
 //
 // A lockfile decides where every package is downloaded from. A changed entry
@@ -156,6 +163,7 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
 
     if (hasBareIpUrl(body)) add("bare-ip-url", "high", name, "contacts a raw IP address");
     if (PIPE_SHELL.test(body)) add("pipe-to-shell", "high", name, "pipes downloaded content to a shell / eval");
+    if (hasHiddenUnicode(body) || hasHiddenUnicode(name)) add("hidden-unicode", "medium", name, "invisible or text-reordering Unicode characters, which can hide code from a reviewer");
     if (opensShellSocket(body)) add("shell-network-socket", "medium", name, "opens a network socket from the shell (/dev/tcp, /dev/udp)");
     if (/\/exfil\b|WF_CALLBACK|WF_CTOKEN|api\.telegram\.org\/bot/.test(body)) {
       add("known-exfil-marker", "high", name, "known exfiltration marker");
@@ -180,6 +188,10 @@ export function scanMessages(messages: string[]): Finding[] {
     if (DECOY_MESSAGES.some((re) => re.test(first))) {
       out.push({ rule: "campaign-commit-message", severity: "high", file: "(commit message)", detail: first.slice(0, 120) });
     }
+  }
+  // Titles and messages are shown to people and given to the AI review.
+  if (messages.some(hasHiddenUnicode)) {
+    out.push({ rule: "hidden-unicode", severity: "medium", file: "(commit message)", detail: "invisible or text-reordering Unicode characters in a title or commit message" });
   }
   return out;
 }
