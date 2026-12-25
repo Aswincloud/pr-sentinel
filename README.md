@@ -19,12 +19,13 @@ Pull requests also get a check that can block the merge: see [Merge gate](#merge
 | Rule | Severity | Catches |
 |---|---|---|
 | `campaign-script`, `known-exfil-marker`, `campaign-commit-message`, `campaign-branch` | high | WFX Phantom (2026-11-11): `.ci-*.sh`, `WF_CALLBACK`, `ci: restore`, `wfx-docs` |
-| `npm-lifecycle-script` | high | new `postinstall` / `preinstall` / `prepare` |
-| `secret-exfil-in-workflow` | high | workflow reads `secrets.*` and echoes / base64 / splits it (portfolio #256) |
+| `npm-lifecycle-script` | high | new `postinstall` / `preinstall` / `prepare` / `prepack` (and their pre/post forms), or a new `binding.gyp`, which npm builds on install |
+| `secret-exfil-in-workflow` | high | workflow reads the secrets context (`secrets.X`, `secrets['X']`, `toJSON(secrets)`, also inside a longer expression) and echoes / base64 / splits it (portfolio #256) |
 | `secret-sent-over-network` | high | workflow reads secrets and calls curl/wget/http |
-| `bare-ip-url`, `pipe-to-shell` | high | URLs whose host is an address (IPv4, IPv6, decimal/hex; loopback is ignored), `curl … \| sh`, `… \| sudo bash`, `bash <(curl …)`, `curl … \| python`, `eval $(…)` |
+| `bare-ip-url`, `pipe-to-shell` | high | URLs whose host is an address (IPv4, IPv6, decimal/hex; loopback is ignored), `curl … \| sh`, `… \| sudo bash`, `… \| /bin/bash`, `… \| env bash`, `bash <(curl …)`, `source <(curl …)`, `curl … \| python`, `eval $(…)` |
 | `force-push-default` | high | force push to the default branch |
 | `workflow-changed`, `pull-request-target`, `harden-runner-removed`, `hidden-script` | medium | anything touching CI or adding hidden scripts |
+| `shell-network-socket` | medium | bash's `/dev/tcp/…` or `/dev/udp/…` sockets to another host, the usual reverse shell (a port check on localhost is ignored) |
 | `lockfile-foreign-source` | medium | a JS lockfile entry that downloads from anywhere but the public npm/yarn registry (other host, git URL, tarball) |
 | `unscannable-file`, `partial-scan` | medium | a workflow / `package.json` whose diff GitHub did not return, or a change too large to fetch in full: reported, never treated as clean |
 | `direct-push-default` | medium | commit on the default branch not from a merged PR (except the App's README refresh) |
@@ -66,8 +67,8 @@ HIGH and MEDIUM go to Slack; info-level events are only logged.
 
 | level | events |
 |---|---|
-| high | new owner added or invited; repo made public, deleted or transferred; org renamed; ruleset or branch protection deleted or disabled; security feature turned off; write deploy key added; secret found (incl. push-protection bypass); this webhook deleted; admin access granted |
-| medium | members, collaborators and teams added or removed; repo created public, renamed, archived or made private; rulesets edited by a human; fine-grained PAT requests; org blocks |
+| high | new owner added or invited; repo made public, deleted or transferred; org renamed; ruleset or branch protection deleted or disabled (a ruleset set to `disabled` or `evaluate` counts, whoever does it); security feature turned off; write deploy key added; secret found (incl. push-protection bypass); this webhook deleted; admin access granted |
+| medium | members, collaborators and teams added or removed; repo created public, renamed, archived or made private; default branch changed; rulesets edited by a human; fine-grained PAT requests; org blocks |
 | info (log only) | private repo created; rulesets edited by our own bots; secret alert resolved; deploy key removed |
 
 ## Merge gate
@@ -88,7 +89,9 @@ A PR is **blocked** when any of these is true:
 - Claude could not review it: down, over budget, too large, or a binary file. The
   Workers AI fallback can alert but never clear a merge;
 - it touches files that decide what runs or who reviews: workflows and actions,
-  CODEOWNERS, Dependabot config, `.npmrc` and similar, git hooks, agent config.
+  CODEOWNERS, Dependabot config, `.npmrc` and similar, `.gitmodules`, git hooks
+  (`.husky/`, `.githooks/`, pre-commit, lefthook), dev containers, agent config and
+  agent instruction files (`CLAUDE.md`, `AGENTS.md`, Copilot instructions, ...).
   Real Dependabot version bumps (every commit made and signed by GitHub, only
   versions changed) are exempt from this one.
 

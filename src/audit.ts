@@ -85,6 +85,8 @@ export function classifyAudit(event: string, p: any): AuditAlert | null {
       if (action === "transferred") return a("high", "repository transferred", repo, actor, repoUrl, `from ${p.changes?.owner?.from?.organization?.login ?? p.changes?.owner?.from?.user?.login ?? "?"}`);
       if (action === "privatized") return a("medium", "repository made private", repo, actor, repoUrl);
       if (action === "renamed") return a("medium", "repository renamed", repo, actor, repoUrl, `from ${p.changes?.repository?.name?.from ?? "?"}`);
+      // Branch rules and the merge gate follow the default branch.
+      if (action === "edited" && p.changes?.default_branch) return a("medium", "default branch changed", repo, actor, repoUrl, `from ${p.changes.default_branch.from ?? "?"} to ${p.repository?.default_branch ?? "?"}`);
       if (action === "archived" || action === "unarchived") return a("medium", `repository ${action}`, repo, actor, repoUrl);
       if (action === "created") return a(p.repository?.private ? "info" : "medium", p.repository?.private ? "private repository created" : "PUBLIC repository created", repo, actor, repoUrl);
       return null;
@@ -97,6 +99,12 @@ export function classifyAudit(event: string, p: any): AuditAlert | null {
       const name = p.repository_ruleset?.name ?? "?";
       const where = repo || p.organization?.login || "?";
       if (action === "deleted") return a("high", `ruleset deleted: ${name}`, where, actor, repoUrl);
+      // Switched from "active" to "disabled" or "evaluate": the rules stop applying,
+      // whoever did it (a stolen bot token would do exactly this).
+      const now = p.repository_ruleset?.enforcement;
+      if (action === "edited" && p.changes?.enforcement?.from === "active" && typeof now === "string" && now !== "active") {
+        return a("high", `ruleset DISABLED: ${name}`, where, actor, repoUrl, `enforcement: active → ${now}`);
+      }
       if (action === "edited") return a(ownBot ? "info" : "medium", `ruleset edited: ${name}`, where, actor, repoUrl);
       if (action === "created") return a(ownBot ? "info" : "medium", `ruleset created: ${name}`, where, actor, repoUrl);
       return null;

@@ -437,13 +437,20 @@ export async function runGateJob(env: Env, job: GateJob, attempt: number): Promi
   }
 }
 
+// GitHub caps webhook payloads at 25 MB.
+const MAX_BODY_BYTES = 25 * 1024 * 1024;
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     if (url.pathname === "/health") return new Response("ok");
     if (url.pathname !== "/webhook" || req.method !== "POST") return new Response("not found", { status: 404 });
+    // Unsigned or oversized requests are turned away before the body is read.
+    const signature = req.headers.get("X-Hub-Signature-256");
+    if (!signature) return new Response("bad signature", { status: 401 });
+    if (Number(req.headers.get("Content-Length") ?? 0) > MAX_BODY_BYTES) return new Response("payload too large", { status: 413 });
     const body = await req.text();
-    if (!(await verifySignature(env.WEBHOOK_SECRET, body, req.headers.get("X-Hub-Signature-256")))) {
+    if (!(await verifySignature(env.WEBHOOK_SECRET, body, signature))) {
       return new Response("bad signature", { status: 401 });
     }
     const event = req.headers.get("X-GitHub-Event") ?? "";

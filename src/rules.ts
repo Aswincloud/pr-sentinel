@@ -22,13 +22,20 @@ export interface ChangedFile {
   identical?: boolean; // set by us: a rename whose blob is unchanged
 }
 
-/** Added lines only (what the change introduces), without the leading "+". */
+/**
+ * Added lines only (what the change introduces), without the leading "+".
+ * GitHub's per-file `patch` starts at the first "@@" hunk and has no "+++ b/file"
+ * header, so every "+" line is content, including one whose text starts with "++".
+ */
 export const addedLines = (patch = ""): string[] =>
-  patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
+  patch.split("\n").filter((l) => l.startsWith("+")).map((l) => l.slice(1));
 
 const isWorkflow = (f: string) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f);
-const LIFECYCLE = /"(preinstall|install|postinstall|prepare|prepublish|prepublishOnly)"\s*:/;
-const SECRET_REF = /\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}|\btoJSON\(\s*secrets\s*\)/;
+// Scripts npm runs by itself on install (or when the package is installed from git).
+const LIFECYCLE = /"(preinstall|install|postinstall|preprepare|prepare|postprepare|prepublish|prepublishOnly|prepack|postpack)"\s*:/;
+// Any read of the secrets context: secrets.NAME, secrets['NAME'], toJSON(secrets),
+// also inside a longer expression such as ${{ secrets.A || secrets.B }}.
+const SECRET_REF = /\bsecrets(?:\.[A-Za-z_]|\s*\[)|\btoJSON\(\s*secrets\s*\)/;
 const OBFUSCATE = /\bbase64\b|\bxxd\b|\bod\s+-|\bfold\s+-w|\brev\b|\bsed\s+'s\/\.\/|\bgzip\b|\bopenssl\s+enc\b|\|\s*tr\s/;
 const EGRESS = /\bcurl\b|\bwget\b|\bnc\b|\bInvoke-WebRequest\b|https?:\/\//;
 // A URL whose host is an address rather than a name: dotted IPv4, bracketed
@@ -40,13 +47,24 @@ const hasBareIpUrl = (text: string): boolean => {
   for (const m of text.matchAll(IP_URL)) if (!LOOPBACK.test(m[1]!)) return true;
   return false;
 };
-const SHELL = "(?:sudo\\s+(?:-\\S+\\s+)*)?(?:ba|z|da|k)?sh\\b";
+// A shell, however it is spelled: sudo bash, /bin/sh, /usr/bin/env bash, fish.
+const SHELL = "(?:sudo\\s+(?:-\\S+\\s+)*)?(?:[\\w.\\/-]*\\/)?(?:env\\s+(?:-\\S+\\s+)*)?(?:ba|z|da|k|fi)?sh\\b";
 const PIPE_SHELL = new RegExp(
-  `\\|\\s*${SHELL}` // curl … | sh, … | sudo bash
+  `\\|&?\\s*${SHELL}` // curl … | sh, … | sudo bash, … |& /bin/bash
   + "|\\beval\\s+\"?\\$\\(" // eval "$(…)"
+  + "|(?:\\bsource|(?:^|[\\s;&|(])\\.)\\s+<\\(\\s*(?:curl|wget)\\b" // source <(curl …), . <(curl …)
   + "|\\b(?:ba|z)?sh\\s+(?:-c\\s+\"?\\$\\(|<\\()\\s*(?:curl|wget)\\b" // bash <(curl …), sh -c "$(curl …)"
   + "|\\b(?:curl|wget)\\b[^|\\n]{0,400}\\|\\s*(?:sudo\\s+)?(?:python[0-9.]*|node|perl|ruby|php)\\b", // curl … | python
 );
+
+// bash's built-in sockets (the usual reverse shell: bash -i >& /dev/tcp/host/port).
+// Loopback is a port check ("wait until the database is up"), not a connection out.
+const DEV_SOCKET = /\/dev\/(?:tcp|udp)\/([^\s\/"'`]+)/g;
+const LOCAL_HOST = /^(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|::1)$/;
+const opensShellSocket = (text: string): boolean => {
+  for (const m of text.matchAll(DEV_SOCKET)) if (!LOCAL_HOST.test(m[1]!)) return true;
+  return false;
+};
 
 // ---- Lockfiles ------------------------------------------------------------
 //
@@ -100,6 +118,10 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
     if (/(^|\/)package\.json$/.test(name) && lines.some((l) => LIFECYCLE.test(l))) {
       add("npm-lifecycle-script", "high", name, "adds an npm install-time lifecycle script");
     }
+    // No script needed: npm runs "node-gyp rebuild" on install when this file exists.
+    if (f.status === "added" && /(^|\/)binding\.gyp$/.test(name)) {
+      add("npm-lifecycle-script", "high", name, "adds binding.gyp, which npm builds (runs) on install");
+    }
 
     // GitHub leaves the patch out when a file's diff is very large. For the
     // files the rules above depend on, "no diff to read" is not "nothing found".
@@ -121,6 +143,7 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
 
     if (hasBareIpUrl(body)) add("bare-ip-url", "high", name, "contacts a raw IP address");
     if (PIPE_SHELL.test(body)) add("pipe-to-shell", "high", name, "pipes downloaded content to a shell / eval");
+    if (opensShellSocket(body)) add("shell-network-socket", "medium", name, "opens a network socket from the shell (/dev/tcp, /dev/udp)");
     if (/\/exfil\b|WF_CALLBACK|WF_CTOKEN|api\.telegram\.org\/bot/.test(body)) {
       add("known-exfil-marker", "high", name, "known exfiltration marker");
     }
@@ -171,11 +194,14 @@ const MANIFEST_VERSION_LINE = /^\s*"((?:@[\w.-]+\/)?[\w.-]+)"\s*:\s*"[~^><=]*\s*
 const GO_REQUIRE_LINE = /^\s*(?:require\s+)?([\w./-]+)\s+v\d[\w.+-]*\s*$/;
 const MANIFEST = /(^|\/)(package\.json|go\.mod|Cargo\.toml|pyproject\.toml)$/;
 
-/** Changed lines split by side, without the leading "+" / "-" and without blanks. */
+/**
+ * Changed lines split by side, without the leading "+" / "-" and without blanks.
+ * Like addedLines: the patch has no file headers, so "+++…" and "---…" are content.
+ */
 function changedSides(patch = ""): { removed: string[]; added: string[] } {
   const removed: string[] = [], added: string[] = [];
   for (const l of patch.split("\n")) {
-    if (!/^[+-]/.test(l) || /^(\+\+\+|---)/.test(l) || l.slice(1).trim() === "") continue;
+    if (!/^[+-]/.test(l) || l.slice(1).trim() === "") continue;
     (l[0] === "+" ? added : removed).push(l.slice(1));
   }
   return { removed, added };
