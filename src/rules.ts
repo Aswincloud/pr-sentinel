@@ -31,6 +31,12 @@ export const addedLines = (patch = ""): string[] =>
   patch.split("\n").filter((l) => l.startsWith("+")).map((l) => l.slice(1));
 
 const isWorkflow = (f: string) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f);
+// An action definition (composite, Docker or JS), wherever it lives: its steps
+// run inside the calling workflow's job, with that job's token and environment.
+const isAction = (f: string) => /(^|\/)action\.ya?ml$/.test(f);
+const isManifest = (f: string) => /(^|\/)package\.json$/.test(f);
+/** What the rules read a file as; a rename can change it without changing a line. */
+const role = (f: string) => (isWorkflow(f) ? "workflow" : isAction(f) ? "action" : isManifest(f) ? "manifest" : "");
 // Scripts npm runs by itself on install (or when the package is installed from git).
 const LIFECYCLE = /"(preinstall|install|postinstall|preprepare|prepare|postprepare|prepublish|prepublishOnly|prepack|postpack)"\s*:/;
 // Any read of the secrets context: secrets.NAME, secrets['NAME'], toJSON(secrets),
@@ -98,6 +104,7 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
     const lines = addedLines(f.patch);
     const body = lines.join("\n");
 
+    if (isAction(name) && !isWorkflow(name)) add("workflow-changed", "medium", name, `action ${f.status}`);
     if (isWorkflow(name)) {
       add("workflow-changed", "medium", name, `workflow ${f.status}`);
       if (SECRET_REF.test(body) && (OBFUSCATE.test(body) || /\becho\b|\bprintf\b|\bcat\b/.test(body))) {
@@ -115,7 +122,7 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
       }
     }
 
-    if (/(^|\/)package\.json$/.test(name) && lines.some((l) => LIFECYCLE.test(l))) {
+    if (isManifest(name) && lines.some((l) => LIFECYCLE.test(l))) {
       add("npm-lifecycle-script", "high", name, "adds an npm install-time lifecycle script");
     }
     // No script needed: npm runs "node-gyp rebuild" on install when this file exists.
@@ -125,8 +132,13 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
 
     // GitHub leaves the patch out when a file's diff is very large. For the
     // files the rules above depend on, "no diff to read" is not "nothing found".
-    if ((isWorkflow(name) || /(^|\/)package\.json$/.test(name)) && (f.status === "added" || f.status === "modified") && !f.patch) {
+    if (role(name) && (f.status === "added" || f.status === "modified") && !f.patch) {
       add("unscannable-file", "medium", name, "diff too large or not provided; the rules could not read it");
+    }
+    // A file renamed (or copied) into one of these names starts to run, but its
+    // diff holds only the lines that changed in the move, often none at all.
+    if (role(name) && (f.status === "renamed" || f.status === "copied") && role(f.previous_filename ?? "") !== role(name)) {
+      add("unscannable-file", "medium", name, `existing file renamed into a ${role(name)}; its content is not in the diff`);
     }
 
     if (JS_LOCKFILE.test(name)) {
@@ -135,9 +147,10 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
     }
 
     const base = name.split("/").pop() ?? name;
-    if (f.status === "added" && /^\.ci-[a-z0-9]{4,}\.sh$/.test(base)) {
+    const isNew = f.status === "added" || f.status === "renamed" || f.status === "copied"; // a rename creates the name too
+    if (isNew && /^\.ci-[a-z0-9]{4,}\.sh$/.test(base)) {
       add("campaign-script", "high", name, "hidden .ci-*.sh script (WFX Phantom pattern)");
-    } else if (f.status === "added" && /^\.[^/]+\.(sh|js|py|mjs|cjs)$/.test(base)) {
+    } else if (isNew && /^\.[^/]+\.(sh|js|py|mjs|cjs)$/.test(base)) {
       add("hidden-script", "medium", name, "adds a hidden script file");
     }
 
@@ -218,7 +231,7 @@ export function isVersionOnlyChange(files: ChangedFile[]): boolean {
     }
     const { removed, added } = changedSides(f.patch);
     if (f.patch === undefined || removed.length + added.length === 0) return false;
-    const line = /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f.filename) ? [USES_LINE] : MANIFEST.test(f.filename) ? [MANIFEST_VERSION_LINE, GO_REQUIRE_LINE] : null;
+    const line = isWorkflow(f.filename) || isAction(f.filename) ? [USES_LINE] : MANIFEST.test(f.filename) ? [MANIFEST_VERSION_LINE, GO_REQUIRE_LINE] : null;
     if (!line) return false;
     // What each line bumps: the action (owner/repo/path) or the package name.
     const subject = (l: string): string | null => {

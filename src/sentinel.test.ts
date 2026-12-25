@@ -726,3 +726,34 @@ test("e2e: a merge that GitHub links a moment late is confirmed on the second lo
   assert.equal(asked, 2);
   assert.equal(slack.length, 0);
 });
+
+// ---- Renames and action files ----
+test("a file renamed into a workflow, action or package.json is flagged: its content is not in the diff", () => {
+  const moved = (filename: string, previous_filename: string, patchText?: string) => rules(scanFiles([{ filename, previous_filename, status: "renamed", patch: patchText }]));
+  assert.deepEqual(moved("package.json", "docs/pkg.txt"), ["unscannable-file"]);
+  assert.deepEqual(moved("web/package.json", "web/package.json.bak", patch('  "name": "x",')), ["unscannable-file"]);
+  assert.deepEqual(moved(".github/workflows/ci.yml", "docs/ci.txt"), ["unscannable-file", "workflow-changed"]);
+  assert.deepEqual(moved(".github/actions/setup/action.yml", "docs/setup.txt"), ["unscannable-file", "workflow-changed"]);
+  assert.deepEqual(rules(scanFiles([{ filename: "package.json", previous_filename: "x.json", status: "copied" }])), ["unscannable-file"]);
+  // same kind of file before and after: an ordinary move
+  assert.deepEqual(moved("app/package.json", "web/package.json"), []);
+  assert.deepEqual(moved(".github/workflows/test.yml", ".github/workflows/ci.yml"), ["workflow-changed"]);
+  assert.deepEqual(moved("docs/b.md", "docs/a.md"), []);
+});
+
+test("hidden scripts created by a rename are flagged like added ones", () => {
+  assert.deepEqual(rules(scanFiles([{ filename: ".ci-ab12cd.sh", previous_filename: "docs/notes.txt", status: "renamed" }])), ["campaign-script"]);
+  assert.deepEqual(rules(scanFiles([{ filename: "tools/.build.js", previous_filename: "tools/build.txt", status: "renamed" }])), ["hidden-script"]);
+  assert.deepEqual(scanFiles([{ filename: ".eslintrc.js", status: "modified", patch: patch("x") }]), []);
+});
+
+test("action.yml files count as CI: changes alert, and a Dependabot pin bump in one is still version-only", () => {
+  assert.deepEqual(rules(scanFiles([{ filename: ".github/actions/setup/action.yml", status: "modified", patch: patch("      run: npm ci") }])), ["workflow-changed"]);
+  assert.deepEqual(rules(scanFiles([{ filename: "action.yaml", status: "added", patch: patch("name: x") }])), ["workflow-changed"]);
+  assert.ok(rules(scanFiles([{ filename: "action.yml", status: "modified" }])).includes("unscannable-file"));
+  assert.deepEqual(scanFiles([{ filename: "src/action.ts", status: "modified", patch: patch("x") }, { filename: "docs/reaction.yml", status: "modified", patch: patch("x") }]), []);
+  const pin = (extra = "") => [{ filename: ".github/actions/setup/action.yml", status: "modified",
+    patch: `-      uses: actions/setup-node@${"a".repeat(40)} # v7.1.0\n+      uses: actions/setup-node@${"b".repeat(40)} # v7.2.0${extra}` }];
+  assert.equal(isVersionOnlyChange(pin()), true);
+  assert.equal(isVersionOnlyChange(pin("\n+      run: npm ci")), false);
+});

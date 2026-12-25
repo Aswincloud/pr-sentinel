@@ -24,10 +24,10 @@ Pull requests also get a check that can block the merge: see [Merge gate](#merge
 | `secret-sent-over-network` | high | workflow reads secrets and calls curl/wget/http |
 | `bare-ip-url`, `pipe-to-shell` | high | URLs whose host is an address (IPv4, IPv6, decimal/hex; loopback is ignored), `curl … \| sh`, `… \| sudo bash`, `… \| /bin/bash`, `… \| env bash`, `bash <(curl …)`, `source <(curl …)`, `curl … \| python`, `eval $(…)` |
 | `force-push-default` | high | force push to the default branch |
-| `workflow-changed`, `pull-request-target`, `harden-runner-removed`, `hidden-script` | medium | anything touching CI or adding hidden scripts |
+| `workflow-changed`, `pull-request-target`, `harden-runner-removed`, `hidden-script` | medium | anything touching CI (workflows and `action.yml` files) or adding hidden scripts, including by rename |
 | `shell-network-socket` | medium | bash's `/dev/tcp/…` or `/dev/udp/…` sockets to another host, the usual reverse shell (a port check on localhost is ignored) |
 | `lockfile-foreign-source` | medium | a JS lockfile entry that downloads from anywhere but the public npm/yarn registry (other host, git URL, tarball) |
-| `unscannable-file`, `partial-scan` | medium | a workflow / `package.json` whose diff GitHub did not return, or a change too large to fetch in full: reported, never treated as clean |
+| `unscannable-file`, `partial-scan` | medium | a workflow / action / `package.json` whose diff GitHub did not return, an existing file renamed into one of those names (its content is not in the diff), or a change too large to fetch in full: reported, never treated as clean |
 | `direct-push-default` | medium | commit on the default branch not from a merged PR (except the App's README refresh). A `(#NN)` in the message only counts when GitHub confirms the commit belongs to a PR merged into that branch |
 | `ai-flag` | from AI | second opinion from Claude through the private LiteLLM gateway; Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) when Claude is unavailable or declines |
 
