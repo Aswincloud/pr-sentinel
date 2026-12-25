@@ -683,3 +683,46 @@ test("webhook: unsigned or oversized requests are refused before the body is rea
   assert.equal((await worker.fetch(req({}) as never, env, ctx)).status, 401);
   assert.equal((await worker.fetch(req({ "X-Hub-Signature-256": "sha256=00", "Content-Length": String(26 * 1024 * 1024) }) as never, env, ctx)).status, 413);
 });
+
+// ---- Pushes to the default branch: "(#NN)" must be a real merged PR ----
+import { prLookup } from "./worker.ts";
+const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40);
+const mainPush = (commits: { id?: string; message: string }[]) => pushPayload({ ref: "refs/heads/main", before: A, created: false, commits });
+const mergedInto = (ref: string) => [{ number: 12, merged_at: "2026-12-25T00:00:00Z", base: { ref } }];
+
+test("e2e: a push to the default branch from a merged PR is quiet, after asking GitHub", async (t) => {
+  const { requests, slack } = await deliver(t, "push", mainPush([{ id: B, message: "feat: thing (#12)\n\nbody" }]),
+    (url) => (url.pathname.endsWith("/pulls") ? mergedInto("main") : { files: benign(1) }));
+  assert.deepEqual(requests, [`/repos/Aswincloud/x/compare/${A}...${B}`, `/repos/Aswincloud/x/commits/${B}/pulls?per_page=100`]);
+  assert.equal(slack.length, 0);
+});
+
+test("e2e: '(#NN)' typed into a direct push does not make it look merged", async (t) => {
+  prLookup.retryMs = 0;
+  const alertFor = async (commits: { id?: string; message: string }[], pulls: (url: URL) => unknown) => {
+    const { slack } = await deliver(t, "push", mainPush(commits), (url) => (url.pathname.endsWith("/pulls") ? pulls(url) as never : { files: benign(1) }));
+    t.mock.restoreAll();
+    return slack.map((s) => s.blocks[1]!.text.text).join("\n");
+  };
+  const one = [{ id: B, message: "fix: typo (#12)" }];
+  assert.match(await alertFor(one, () => []), /direct-push-default.*names a PR, but GitHub knows no merged PR for commit bbbbbbb/);
+  assert.match(await alertFor(one, () => [{ number: 12, merged_at: null, base: { ref: "main" } }]), /direct-push-default/); // open PR
+  assert.match(await alertFor(one, () => mergedInto("dev")), /direct-push-default/); // merged somewhere else
+  assert.match(await alertFor(one, () => 500), /direct-push-default.*could not be asked/);
+  assert.match(await alertFor([{ message: "fix: typo (#12)" }], () => mergedInto("main")), /direct-push-default.*did not say which commits/);
+  // every commit of the push is checked, not only the last
+  assert.match(await alertFor([{ id: C, message: "x (#11)" }, { id: B, message: "y (#12)" }], (url) => (url.pathname.includes(C) ? [] : mergedInto("main"))), /no merged PR for commit ccccccc/);
+  assert.equal(await alertFor([{ id: C, message: "x (#11)" }, { id: B, message: "y (#12)" }], () => mergedInto("main")), "");
+  assert.match(await alertFor(Array.from({ length: 11 }, () => ({ id: B, message: "y (#12)" })), () => mergedInto("main")), /too many to confirm/);
+  // unchanged: no PR number at all
+  assert.match(await alertFor([{ id: B, message: "fix: typo" }], () => mergedInto("main")), /not from a merged PR/);
+});
+
+test("e2e: a merge that GitHub links a moment late is confirmed on the second look", async (t) => {
+  prLookup.retryMs = 0;
+  let asked = 0;
+  const { slack } = await deliver(t, "push", mainPush([{ id: B, message: "feat: thing (#12)" }]),
+    (url) => (url.pathname.endsWith("/pulls") ? (asked++ ? mergedInto("main") : []) : { files: benign(1) }));
+  assert.equal(asked, 2);
+  assert.equal(slack.length, 0);
+});

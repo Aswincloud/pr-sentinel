@@ -28,7 +28,7 @@ Pull requests also get a check that can block the merge: see [Merge gate](#merge
 | `shell-network-socket` | medium | bash's `/dev/tcp/…` or `/dev/udp/…` sockets to another host, the usual reverse shell (a port check on localhost is ignored) |
 | `lockfile-foreign-source` | medium | a JS lockfile entry that downloads from anywhere but the public npm/yarn registry (other host, git URL, tarball) |
 | `unscannable-file`, `partial-scan` | medium | a workflow / `package.json` whose diff GitHub did not return, or a change too large to fetch in full: reported, never treated as clean |
-| `direct-push-default` | medium | commit on the default branch not from a merged PR (except the App's README refresh) |
+| `direct-push-default` | medium | commit on the default branch not from a merged PR (except the App's README refresh). A `(#NN)` in the message only counts when GitHub confirms the commit belongs to a PR merged into that branch |
 | `ai-flag` | from AI | second opinion from Claude through the private LiteLLM gateway; Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) when Claude is unavailable or declines |
 
 The diff is untrusted: the AI is told so, its output is parsed as strict JSON,

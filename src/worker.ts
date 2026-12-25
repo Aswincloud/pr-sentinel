@@ -48,6 +48,8 @@ interface Change {
   toDefault?: boolean;
   /** Set when the diff we could fetch is known to be incomplete; never quiet. */
   partial?: string;
+  /** Push to the default branch whose messages name a PR ("(#12)") that GitHub does not confirm: why. */
+  prUnconfirmed?: string;
 }
 
 async function readToken(env: Env, repo: string): Promise<string> {
@@ -80,6 +82,36 @@ async function ghPages<T>(token: string, path: string, maxPages: number): Promis
     if (batch.length < PAGE) break;
   }
   return out;
+}
+
+// A merged PR leaves "(#NN)" at the end of the commit's first line. Anyone can
+// type that, so it only counts once GitHub confirms it (confirmMergedPr).
+const namesPr = (messages: string[]): boolean => messages.length > 0 && messages.every((m) => /\(#\d+\)\s*$/.test(m.split("\n")[0] ?? ""));
+const MAX_CONFIRMED_COMMITS = 10;
+/** Wait before asking once more, in case GitHub has not linked a fresh merge yet. Tests set it to 0. */
+export const prLookup = { retryMs: 2000 };
+
+/**
+ * Null when every pushed commit belongs to a PR that was merged into `branch`;
+ * otherwise the reason it could not be confirmed. Never throws: a lookup that
+ * fails is a reason too, not a failed scan.
+ */
+async function confirmMergedPr(token: string, repoFull: string, branch: string, ids: unknown[]): Promise<string | null> {
+  if (ids.length === 0 || ids.length > MAX_CONFIRMED_COMMITS) return `${ids.length} commits in one push, too many to confirm`;
+  for (const id of ids) {
+    if (typeof id !== "string" || !/^[0-9a-f]{40,64}$/.test(id)) return "the push did not say which commits it brought";
+    const short = id.slice(0, 7);
+    try {
+      const merged = async () => (await gh<{ merged_at?: string | null; base?: { ref?: string } }[]>(token, `/repos/${repoFull}/commits/${id}/pulls?per_page=${PAGE}`))
+        .some((pr) => Boolean(pr.merged_at) && pr.base?.ref === branch);
+      if (await merged()) continue;
+      await new Promise((res) => setTimeout(res, prLookup.retryMs));
+      if (!(await merged())) return `GitHub knows no merged PR for commit ${short}`;
+    } catch {
+      return `GitHub could not be asked about commit ${short}`;
+    }
+  }
+  return null;
 }
 
 const isZeroSha = (s: unknown) => typeof s !== "string" || s === "" || /^0+$/.test(s);
@@ -146,11 +178,13 @@ async function loadChange(env: Env, event: string, p: any): Promise<Change | nul
       if (base || pushed > 1) partial = "only the last commit of this push could be diffed";
     }
     if (files.length >= COMPARE_FILE_CAP) partial = `more than ${COMPARE_FILE_CAP - 1} files changed; only the first ${files.length} could be scanned`;
+    const messages: string[] = (p.commits ?? []).map((c: { message?: unknown }) => String(c?.message ?? ""));
+    const prUnconfirmed = toDefault && namesPr(messages)
+      ? (await confirmMergedPr(token, repoFull, defaultBranch, (p.commits as { id?: unknown }[]).map((c) => c?.id))) ?? undefined : undefined;
     return {
       kind: "push", repo: repoFull, title: isTag ? `push of tag ${ref.replace("refs/tags/", "")}` : `push to ${ref.replace("refs/heads/", "")}`,
       url: p.compare ?? `https://github.com/${repoFull}/commit/${head}`, actor: p.pusher?.name ?? p.sender?.login ?? "?",
-      ref, messages: (p.commits ?? []).map((c: { message?: unknown }) => String(c?.message ?? "")), files,
-      forced: Boolean(p.forced), toDefault, partial,
+      ref, messages, files, forced: Boolean(p.forced), toDefault, partial, prUnconfirmed,
     };
   }
   return null;
@@ -158,14 +192,14 @@ async function loadChange(env: Env, event: string, p: any): Promise<Change | nul
 
 // Pushes to the default branch that don't come from a merged PR are worth a look
 // on their own: merges arrive through the merge queue (gh-readonly-queue/*) and
-// carry "(#NN)" in the message.
+// carry "(#NN)" in the message, which loadChange has checked with GitHub.
 function directPushFindings(c: Change): Finding[] {
   if (c.kind !== "push" || !c.toDefault) return [];
   const out: Finding[] = [];
   if (c.forced) out.push({ rule: "force-push-default", severity: "high", file: "(branch)", detail: `force push to ${c.ref}` });
-  const viaPr = c.messages.length > 0 && c.messages.every((m) => /\(#\d+\)\s*$/.test(m.split("\n")[0] ?? ""));
   const known = matchKnownAutomation(c.repo, c.actor, c.files, c.messages);
-  if (!viaPr && !known) out.push({ rule: "direct-push-default", severity: "medium", file: "(branch)", detail: "commit on the default branch not from a merged PR" });
+  if (c.prUnconfirmed) out.push({ rule: "direct-push-default", severity: "medium", file: "(branch)", detail: `commit message names a PR, but ${c.prUnconfirmed}` });
+  else if (!namesPr(c.messages) && !known) out.push({ rule: "direct-push-default", severity: "medium", file: "(branch)", detail: "commit on the default branch not from a merged PR" });
   return out;
 }
 
