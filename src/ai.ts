@@ -38,10 +38,11 @@ Reply with ONLY a JSON object: {"risk":"high"|"medium"|"low","reason":"<one sent
 
 /**
  * The user turn for either model. Title and diff are attacker-controlled, so
- * neither can close the <diff> block and continue as text outside it.
+ * neither can close the <diff> block and continue as text outside it, however
+ * the tag is spelled ("</diff >", "< /diff>", a line break before ">").
  */
 export function userPrompt(title: string, clippedDiff: string): string {
-  const defuse = (t: string) => t.replace(/<(\/?)diff>/gi, "<$1 diff>");
+  const defuse = (t: string) => t.replace(/<([\s\/]*)diff\b/gi, "<$1 diff");
   return `Change title: ${defuse(title.replace(/\s+/g, " ")).slice(0, 200)}\n<diff>\n${defuse(clippedDiff)}\n</diff>`;
 }
 

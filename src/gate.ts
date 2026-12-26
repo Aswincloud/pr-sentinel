@@ -87,12 +87,16 @@ export function mergeGroupPr(ref: string): number | null {
 // Files that change what CI, installs or coding agents execute, or who must
 // review. An AI can be talked round, so these always need a person.
 const SENSITIVE: [RegExp, string][] = [
-  [/^\.github\/(workflows|actions)\//, "CI workflow or action"],
+  [/^(\.github\/(workflows|actions)\/|action\.ya?ml$)/, "CI workflow or action"],
   [/^(\.github\/|docs\/)?CODEOWNERS$/, "CODEOWNERS"],
   [/^\.github\/dependabot\.ya?ml$/, "Dependabot config"],
-  [/(^|\/)(\.npmrc|\.yarnrc(\.yml)?|\.pnpmfile\.cjs|pip\.conf)$/, "package manager config"],
-  [/(^|\/)\.husky\//, "git hook"],
+  [/(^|\/)(\.npmrc|\.yarnrc(\.yml)?|\.pnpmfile\.cjs|pip\.conf|bunfig\.toml)$/, "package manager config"],
+  [/(^|\/)\.gitmodules$/, "git submodule source"],
+  [/(^|\/)(\.husky\/|\.githooks\/|\.pre-commit-config\.ya?ml$|lefthook\.ya?ml$)/, "git hook"],
   [/(^|\/)(\.claude\/|\.mcp\.json$|\.cursor\/|\.vscode\/tasks\.json$)/, "editor or agent config that can run commands"],
+  [/(^|\/)(\.devcontainer\/|\.devcontainer\.json$)/, "dev container config that can run commands"],
+  // Coding agents work in these repos with commit rights and do what these files say.
+  [/(^|\/)(CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules)$|^\.github\/copilot-instructions\.md$/, "instructions for coding agents"],
 ];
 
 export function sensitiveFiles(files: ChangedFile[]): { file: string; why: string }[] {

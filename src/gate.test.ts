@@ -27,10 +27,13 @@ test("gate: blocks on any finding, no AI verdict, or only the Workers AI fallbac
 
 test("gate: files that change CI, reviewers or installs always need a person", () => {
   for (const f of [".github/workflows/ci.yml", ".github/actions/x/action.yml", ".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS",
-    ".github/dependabot.yml", ".npmrc", "web/.npmrc", ".husky/pre-commit", ".claude/settings.json", ".mcp.json", ".vscode/tasks.json"]) {
+    ".github/dependabot.yml", ".npmrc", "web/.npmrc", ".husky/pre-commit", ".claude/settings.json", ".mcp.json", ".vscode/tasks.json",
+    "action.yml", ".gitmodules", ".githooks/pre-push", ".pre-commit-config.yaml", "lefthook.yml", "bunfig.toml", ".devcontainer/devcontainer.json",
+    ".devcontainer.json", "CLAUDE.md", "web/AGENTS.md", ".cursorrules", ".github/copilot-instructions.md"]) {
     assert.equal(decide({ ...base, files: [src(f)] }).blocked, true, f);
   }
-  for (const f of ["src/workflows.ts", "docs/codeowners.md", ".vscode/settings.json", ".github/ISSUE_TEMPLATE/bug.md"]) {
+  for (const f of ["src/workflows.ts", "docs/codeowners.md", ".vscode/settings.json", ".github/ISSUE_TEMPLATE/bug.md",
+    "src/action.yml", "docs/claude.md", "docs/gitmodules.md", "README.md"]) {
     assert.equal(decide({ ...base, files: [src(f)] }).blocked, false, f);
   }
 });
