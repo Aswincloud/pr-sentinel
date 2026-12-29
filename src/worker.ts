@@ -13,7 +13,7 @@ import type { AiBinding, AiVerdict } from "./ai.ts";
 import { GATE_REVIEW, reviewDiff, type ClaudeEnv, type ReviewOptions } from "./claude.ts";
 import {
   conclude, decide, enforcing, findApproval, gateConfigured, gateJob, gateToken, isGenuineDependabot, isMergeQueuePush,
-  runMergeGroupJob, setCheck, summary, type GateEnv, type GateJob, type PrCommit,
+  runMergeGroupJob, setCheck, summary, unreadableFiles, type GateEnv, type GateJob, type PrCommit,
 } from "./gate.ts";
 import { appJwt, importPkcs8, mintInstallationToken } from "./github.ts";
 import { AUDIT_EVENTS, auditSlackMessage, classifyAudit } from "./audit.ts";
@@ -296,6 +296,15 @@ async function analyze(env: Env, c: Change, opts: ReviewOptions = {}): Promise<A
   const findings = [...scanFiles(c.files), ...scanMessages(c.messages), ...scanBranch(c.ref), ...directPushFindings(c)];
   // We could not see the whole change: say so instead of implying it is clean.
   if (c.partial) findings.push({ rule: "partial-scan", severity: "medium", file: "(diff)", detail: c.partial });
+  // GitHub leaves out the diff of a very large file. Then nothing read it, neither
+  // the rules nor the AI, whatever kind of file it is: say so (scanFiles already
+  // does for workflows and manifests).
+  const unread = new Set(unreadableFiles(c.files, c.repo).map((u) => u.file));
+  for (const f of c.files) {
+    if (f.patch !== undefined || !(f.changes ?? 0) || f.status === "removed" || !unread.has(f.filename)) continue;
+    if (findings.some((x) => x.rule === "unscannable-file" && x.file === f.filename)) continue;
+    findings.push({ rule: "unscannable-file", severity: "medium", file: f.filename, detail: `diff too large for GitHub to show (${f.changes} changed lines); nothing could read it` });
+  }
   let ai: AiVerdict | null = null;
   let aiModel: string | null = null;
   if (c.files.length) ({ verdict: ai, model: aiModel } = await reviewDiff(env, c.title, buildDiff(c.files), undefined, opts));
@@ -489,6 +498,32 @@ export async function runGateJob(env: Env, job: GateJob, attempt: number): Promi
 // GitHub caps webhook payloads at 25 MB.
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 
+/**
+ * The request body as text, or null once it passes `max` bytes. Content-Length
+ * is only what the sender claims (and is absent on a chunked upload), so the
+ * bytes are counted as they arrive and the rest is never read.
+ */
+async function readBody(req: Request, max: number): Promise<string | null> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) { all.set(c, at); at += c.byteLength; }
+  return new TextDecoder().decode(all);
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
@@ -498,7 +533,8 @@ export default {
     const signature = req.headers.get("X-Hub-Signature-256");
     if (!signature) return new Response("bad signature", { status: 401 });
     if (Number(req.headers.get("Content-Length") ?? 0) > MAX_BODY_BYTES) return new Response("payload too large", { status: 413 });
-    const body = await req.text();
+    const body = await readBody(req, MAX_BODY_BYTES);
+    if (body === null) return new Response("payload too large", { status: 413 });
     if (!(await verifySignature(env.WEBHOOK_SECRET, body, signature))) {
       return new Response("bad signature", { status: 401 });
     }

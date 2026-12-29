@@ -938,3 +938,38 @@ test("lockfile: an npm entry must download the package it is named after", () =>
   // only npm's own lockfiles are read this way
   assert.deepEqual(scanFiles([{ ...bad, filename: "yarn.lock" }]), []);
 });
+
+test("webhook: an oversized body is cut off while it is read, whatever Content-Length says", async () => {
+  const env = { WEBHOOK_SECRET: "s" } as Env;
+  const ctx = { waitUntil() {} } as unknown as ExecutionContext;
+  let sent = 0, cancelled = false;
+  const chunk = new Uint8Array(1024 * 1024);
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) { sent++; if (sent > 200) c.close(); else c.enqueue(chunk); }, // 200 MB if nobody stops it
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  // no Content-Length at all, as on a chunked upload
+  const req = { url: "https://h/webhook", method: "POST", headers: new Headers({ "X-Hub-Signature-256": "sha256=00" }), body };
+  assert.equal((await worker.fetch(req as never, env, ctx)).status, 413);
+  assert.ok(cancelled, "the rest of the body is not read");
+  assert.ok(sent <= 27, `stopped after ${sent} MB`);
+});
+
+test("e2e: a file whose diff GitHub left out is reported, not passed as clean", async (t) => {
+  const big: ChangedFile = { filename: "scripts/build.sh", status: "added", changes: 24000 }; // no patch: too large to show
+  const push = await deliver(t, "push", pushPayload(), () => ({ files: [big, ...benign(1)] }));
+  assert.equal(push.slack.length, 1);
+  assert.match(push.slack[0]!.blocks[1]!.text.text, /unscannable-file\* — diff too large for GitHub to show \(24000 changed lines\).*`scripts\/build\.sh`/);
+  // a workflow is already reported by the rules: once is enough
+  t.mock.restoreAll();
+  const wf = await deliver(t, "push", pushPayload(), () => ({ files: [{ filename: ".github/workflows/ci.yml", status: "modified", changes: 24000 }] }));
+  assert.equal(wf.slack[0]!.blocks[1]!.text.text.match(/unscannable-file/g)!.length, 1);
+  // binary files (no changed lines), deletions and the known bulk data are not this rule's business
+  t.mock.restoreAll();
+  const quiet = await deliver(t, "push", pushPayload(), () => ({ files: [{ filename: "logo.png", status: "added", changes: 0 }, { filename: "old/dump.sql", status: "removed", changes: 90000 }] }));
+  assert.equal(quiet.slack.length, 0);
+  t.mock.restoreAll();
+  const perfRepo = { full_name: "Aswincloud/ttnn-performance-dashboard", name: "ttnn-performance-dashboard", default_branch: "main" };
+  const perf = await deliver(t, "push", { ...pushPayload(), repository: perfRepo }, () => ({ files: [{ filename: "data/latest/latest_bf16_32x32.json", status: "modified", changes: 9000 }] }));
+  assert.equal(perf.slack.length, 0);
+});

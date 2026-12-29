@@ -396,3 +396,12 @@ test("worker: only signed PR deliveries are queued", async () => {
   assert.equal((await post(sig)).status, 202);
   assert.deepEqual(sent, [{ type: "pr", repo: "Aswincloud/app", number: 7, sha: SHA }]);
 });
+
+test("gate: a file the scan already reported as unreadable gives one reason, not two", () => {
+  const files: ChangedFile[] = [{ filename: "scripts/build.sh", status: "added", changes: 24000 }];
+  const reported = decide({ ...base, files, findings: [{ rule: "unscannable-file", severity: "medium", file: "scripts/build.sh", detail: "diff too large for GitHub to show" }] });
+  assert.equal(reported.blocked, true);
+  assert.equal(reported.reasons.length, 1);
+  // and it is still blocked when the scan said nothing
+  assert.deepEqual(decide({ ...base, files }).reasons, ["could not be reviewed: diff too large for GitHub to show [scripts/build.sh]"]);
+});

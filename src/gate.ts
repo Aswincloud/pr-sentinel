@@ -164,7 +164,10 @@ export function decide(input: {
       if (!findings.some((f) => f.file === s.file)) reasons.push(`sensitive file, needs a person: ${s.why} [${s.file}]`);
     }
   }
-  for (const u of unreadableFiles(files, repo)) reasons.push(`could not be reviewed: ${u.why} [${u.file}]`);
+  for (const u of unreadableFiles(files, repo)) {
+    // Already said by the scan as a finding: one reason per file is enough.
+    if (!findings.some((f) => f.rule === "unscannable-file" && f.file === u.file)) reasons.push(`could not be reviewed: ${u.why} [${u.file}]`);
+  }
   if (files.length > 0) {
     // The Workers AI fallback is fine for an alert but too weak to clear a merge.
     if (!ai || !aiModel?.startsWith("claude")) reasons.push("Claude could not review this change");
