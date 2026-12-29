@@ -87,7 +87,7 @@ export const hasHiddenUnicode = (text: string): boolean => HIDDEN_UNICODE.test(t
 // A lockfile decides where every package is downloaded from. A changed entry
 // that points away from the public registry (another host, a git URL, a
 // tarball) swaps the code that gets installed without touching the manifest.
-const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum|Cargo\.lock|poetry\.lock|requirements[\w-]*\.txt)$/;
+const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum|Cargo\.lock|poetry\.lock)$/;
 const JS_LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock)$/;
 const PUBLIC_REGISTRIES = new Set(["registry.npmjs.org", "registry.yarnpkg.com"]);
 const SOURCE_URL = /(?:git\+)?(?:https?|ssh|git|file):\/\/?([^\/\s"'#?]*)/g;
@@ -260,6 +260,30 @@ const MANIFEST_VERSION_LINE = /^\s*"((?:@[\w.-]+\/)?[\w.-]+)"\s*:\s*"[~^><=]*\s*
 const GO_REQUIRE_LINE = /^\s*(?:require\s+)?([\w./-]+)\s+v\d[\w.+-]*\s*$/;
 const MANIFEST = /(^|\/)(package\.json|go\.mod|Cargo\.toml|pyproject\.toml)$/;
 
+// pip reads a requirements file line by line, and a line can be much more than a
+// version: another index (--index-url), a URL or git source, a local path, a new
+// package. So it is a manifest, not a generated lockfile.
+const REQUIREMENTS = /(^|\/)requirements[\w-]*\.txt$/;
+const REQUIREMENT = /^([A-Za-z0-9][\w.-]*)(?:\[[\w,.-]*\])?\s?(?:==|~=|>=)\s?\d[\w.*+!]*$/;
+const REQUIREMENT_MARKER = /^[\w\s."'<>=!()]*$/; // "; python_version >= '3.9'": no room for an option
+const REQUIREMENT_HASH = /^--hash=sha256:[0-9a-f]{64}$/;
+
+/**
+ * The package a requirements line pins, "" for a line that installs nothing by
+ * itself (comment, hash of the pinned file), null for anything else.
+ */
+function requirementSubject(line: string): string | null {
+  let t = line.trim();
+  if (t.endsWith("\\")) t = t.slice(0, -1).trim(); // continues on the next line
+  if (t.startsWith("#") || REQUIREMENT_HASH.test(t)) return "";
+  const comment = t.indexOf(" #");
+  if (comment >= 0) t = t.slice(0, comment).trim();
+  const semi = t.indexOf(";");
+  if (semi >= 0 && !REQUIREMENT_MARKER.test(t.slice(semi + 1))) return null;
+  const m = REQUIREMENT.exec((semi >= 0 ? t.slice(0, semi) : t).trim());
+  return m ? m[1]!.toLowerCase() : null;
+}
+
 /**
  * Changed lines split by side, without the leading "+" / "-" and without blanks.
  * Like addedLines: the patch has no file headers, so "+++…" and "---…" are content.
@@ -285,16 +309,19 @@ export function isVersionOnlyChange(files: ChangedFile[]): boolean {
     const { removed, added } = changedSides(f.patch);
     if (f.patch === undefined || removed.length + added.length === 0) return false;
     const line = isWorkflow(f.filename) || isAction(f.filename) ? [USES_LINE] : MANIFEST.test(f.filename) ? [MANIFEST_VERSION_LINE, GO_REQUIRE_LINE] : null;
-    if (!line) return false;
+    const requirements = REQUIREMENTS.test(f.filename);
+    if (!line && !requirements) return false;
     // What each line bumps: the action (owner/repo/path) or the package name.
     const subject = (l: string): string | null => {
-      for (const re of line) {
+      if (requirements) return requirementSubject(l);
+      for (const re of line!) {
         const m = re.exec(l);
         if (m) return (re === USES_LINE ? m[2] : m[1]) ?? null;
       }
       return null;
     };
-    const before = removed.map(subject), after = added.map(subject);
+    const named = (side: string[]) => side.map(subject).filter((n) => n !== "");
+    const before = named(removed), after = named(added);
     if (before.includes(null) || after.includes(null)) return false;
     // A bump changes versions, never WHAT is depended on: the same names must
     // appear on both sides, so a swapped-in look-alike package or action alerts.

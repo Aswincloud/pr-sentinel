@@ -886,3 +886,22 @@ test("e2e: a commit someone else added to a Dependabot PR is not quieted as a bu
     assert.match(slack[0]!.blocks[1]!.text.text, /workflow-changed/);
   }
 });
+
+test("requirements.txt is a manifest: a pin bump is version-only, any other line is not", () => {
+  const req = (patch: string, filename = "requirements.txt") => isVersionOnlyChange([{ filename, status: "modified", patch }]);
+  const h = (c: string) => `    --hash=sha256:${c.repeat(64)}`;
+  assert.equal(req("-requests==2.31.0\n+requests==2.32.3"), true);
+  assert.equal(req("-Django[argon2]>=5.0,\n+Django[argon2]>=5.1", "api/requirements-dev.txt"), false); // a second clause is not a plain pin
+  assert.equal(req("-uvicorn[standard]~=0.29.0 ; python_version >= '3.9'  # server\n+uvicorn[standard]~=0.30.1 ; python_version >= '3.9'  # server", "api/requirements-dev.txt"), true);
+  // pip-compile output: pin, hashes on continuation lines, a comment
+  assert.equal(req(`-requests==2.31.0 \\\n-${h("a")} \\\n-${h("b")}\n+requests==2.32.3 \\\n+${h("c")} \\\n+${h("d")}\n+    # via -r requirements.in`), true);
+  // none of these is a version
+  for (const added of [
+    "--index-url https://pypi.evil.example/simple", "--extra-index-url https://pypi.evil.example/simple", "-r other.txt", "-e .",
+    "requests @ https://evil.example/requests.tar.gz", "git+https://github.com/someone/requests.git", "./vendor/requests", "https://evil.example/r.whl",
+    "requests==2.32.3 --index-url https://pypi.evil.example/simple", "requests==2.32.3 ; python_version >= '3.9' --hash=sha256:abc", "reqeusts==2.32.3",
+  ]) assert.equal(req(`-requests==2.31.0\n+${added}`), false, added);
+  // a new package is not a bump, and a renamed one is a different package
+  assert.equal(req("+left-pad==1.0.0"), false);
+  assert.equal(req("-requests==2.31.0\n+requests==2.32.3\n+left-pad==1.0.0"), false);
+});
