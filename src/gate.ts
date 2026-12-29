@@ -93,10 +93,10 @@ const SENSITIVE: [RegExp, string][] = [
   [/(^|\/)(\.npmrc|\.yarnrc(\.yml)?|\.pnpmfile\.cjs|pip\.conf|bunfig\.toml)$/, "package manager config"],
   [/(^|\/)\.gitmodules$/, "git submodule source"],
   [/(^|\/)(\.husky\/|\.githooks\/|\.pre-commit-config\.ya?ml$|lefthook\.ya?ml$)/, "git hook"],
-  [/(^|\/)(\.claude\/|\.mcp\.json$|\.cursor\/|\.vscode\/tasks\.json$)/, "editor or agent config that can run commands"],
+  [/(^|\/)(\.claude\/|\.mcp\.json$|\.cursor\/|\.codex\/|\.gemini\/|\.windsurf\/|\.roo\/|\.vscode\/(tasks|mcp)\.json$)/, "editor or agent config that can run commands"],
   [/(^|\/)(\.devcontainer\/|\.devcontainer\.json$)/, "dev container config that can run commands"],
   // Coding agents work in these repos with commit rights and do what these files say.
-  [/(^|\/)(CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules)$|^\.github\/copilot-instructions\.md$/, "instructions for coding agents"],
+  [/(^|\/)(CLAUDE(\.local)?\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.clinerules)$|(^|\/)\.clinerules\/|^\.github\/(copilot-instructions\.md$|instructions\/)/, "instructions for coding agents"],
 ];
 
 export function sensitiveFiles(files: ChangedFile[]): { file: string; why: string }[] {
@@ -164,7 +164,10 @@ export function decide(input: {
       if (!findings.some((f) => f.file === s.file)) reasons.push(`sensitive file, needs a person: ${s.why} [${s.file}]`);
     }
   }
-  for (const u of unreadableFiles(files, repo)) reasons.push(`could not be reviewed: ${u.why} [${u.file}]`);
+  for (const u of unreadableFiles(files, repo)) {
+    // Already said by the scan as a finding: one reason per file is enough.
+    if (!findings.some((f) => f.rule === "unscannable-file" && f.file === u.file)) reasons.push(`could not be reviewed: ${u.why} [${u.file}]`);
+  }
   if (files.length > 0) {
     // The Workers AI fallback is fine for an alert but too weak to clear a merge.
     if (!ai || !aiModel?.startsWith("claude")) reasons.push("Claude could not review this change");

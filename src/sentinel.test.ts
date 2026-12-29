@@ -568,10 +568,13 @@ test("e2e: deleted refs and the merge queue bot's branches are skipped without a
   assert.equal(mq.requests.length + mq.slack.length, 0);
 });
 
+// What GitHub reports for a commit Dependabot made: its author, committed and signed by GitHub.
+const signedBump = { author: { login: "dependabot[bot]" }, committer: { login: "web-flow" }, commit: { message: "build(deps-dev): bump wrangler", verification: { verified: true } } };
+
 test("e2e: a Dependabot bump is quiet, but not when part of the diff could not be read", async (t) => {
   const bump: ChangedFile = { filename: "package.json", status: "modified", patch: `-    "wrangler": "^4.103.0",\n+    "wrangler": "^4.158.0",` };
   const dep = (changed_files: number) => { const p = prPayload(changed_files); p.pull_request.user.login = "dependabot[bot]"; return p; };
-  const route: Route = (url) => (url.pathname.endsWith("/files") ? [bump] : [{ commit: { message: "build(deps-dev): bump wrangler" } }]);
+  const route: Route = (url) => (url.pathname.endsWith("/files") ? [bump] : [signedBump]);
   assert.equal((await deliver(t, "pull_request", dep(1), route)).slack.length, 0);
   t.mock.restoreAll();
   const partial = await deliver(t, "pull_request", dep(4000), route);
@@ -771,4 +774,261 @@ test("hidden-unicode: bidi controls and invisible tag characters are flagged; or
   assert.deepEqual(scanFiles([{ filename: "src/a.ts", status: "modified", patch: "-bad \u202E line\n+good line" }]), []);
   assert.deepEqual(rules(scanMessages(["docs: tidy", `fix: typo${tags}`])), ["hidden-unicode"]);
   assert.deepEqual(scanMessages(["fix: שלום ❤\uFE0F (#12)"]), []);
+});
+
+test("lockfile: a registry address earlier on the line does not vouch for a later one", () => {
+  // JSON does not care about line breaks, so one line can hold several values.
+  assert.equal(foreignLockfileSource(patch(`    "node_modules/w": { "homepage": "https://registry.npmjs.org/w", "resolved": "https://evil.example/w.tgz" },`)), "evil.example");
+  assert.equal(foreignLockfileSource(patch(`    "node_modules/w": {"resolved": "https://registry.npmjs.org/w/-/w-1.0.0.tgz"}, "node_modules/x": {"resolved": "https://evil.example/x.tgz"}`)), "evil.example");
+  assert.equal(foreignLockfileSource(patch(`    "node_modules/w": { "resolved": "https://registry.npmjs.org/w/-/w-1.0.0.tgz", "integrity": "sha512-abc" },`)), null);
+});
+
+test("lockfile: remote sources that are not written as a URL are flagged; workspace paths are not", () => {
+  assert.equal(foreignLockfileSource(patch(`      "resolved": "github:someone/fork#0123abc",`)), "github:someone/fork#0123abc");
+  assert.equal(foreignLockfileSource(patch(`      "resolved": "git@github.com:someone/fork.git",`)), "git@github.com:someone/fork.git");
+  assert.equal(foreignLockfileSource(patch(`    resolution: {commit: 0123abc, repo: https://github.com/someone/fork.git, type: git}`)), "github.com");
+  // npm workspaces and local packages: the code is in this repository, so it is in the diff
+  assert.equal(foreignLockfileSource(patch(`      "resolved": "packages/core",`, `      "link": true`)), null);
+  assert.equal(foreignLockfileSource(patch(`      "resolved": "file:../shared",`)), null);
+  // a package that merely has one of the words in its name
+  assert.equal(foreignLockfileSource(patch(`    "node_modules/get-npm-tarball-url": {`, `      "tarball-fs": "2.1.0",`, `    resolution: {integrity: sha512-abc}`)), null);
+});
+
+test("lockfile: Yarn 2+ resolutions are read too", () => {
+  const berry = (r: string) => foreignLockfileSource(patch(`  resolution: "${r}"`));
+  assert.equal(berry("tsx@npm:4.0.0"), null);
+  assert.equal(berry("@types/node@npm:26.0.0"), null);
+  assert.equal(berry("web@workspace:packages/web"), null);
+  assert.equal(berry("typescript@patch:typescript@npm%3A5.9.0#optional!builtin<compat/typescript>::version=5.9.0&hash=abc"), null);
+  assert.equal(berry("w@https://evil.example/w.tgz"), "evil.example");
+  assert.equal(berry("@scope/w@https://github.com/someone/fork.git#commit=0123abc"), "github.com");
+  assert.equal(berry("w@npm:1.0.0::__archiveUrl=https%3A%2F%2Fevil.example%2Fw.tgz"), "evil.example");
+  assert.equal(berry("w@npm:1.0.0::__archiveUrl=https%3A%2F%2Fregistry.npmjs.org%2Fw%2F-%2Fw-1.0.0.tgz"), null);
+  assert.deepEqual(rules(scanFiles([{ filename: "yarn.lock", status: "modified", patch: patch(`  resolution: "w@https://evil.example/w.tgz"`) }])), ["lockfile-foreign-source"]);
+});
+
+test("hidden-unicode: runs of variation selectors or zero-width characters (data hidden in an 'empty' string) are flagged", () => {
+  const scan = (line: string) => rules(scanFiles([{ filename: "src/a.js", status: "modified", patch: patch(line) }]));
+  const hide = (text: string, base: number) => [...text].map((ch) => String.fromCodePoint(base + ch.charCodeAt(0))).join("");
+  assert.deepEqual(scan(`const s = '${hide("fetch(x)", 0xe0100)}';`), ["hidden-unicode"]);
+  assert.deepEqual(scan("const s = '\uFE01\uFE02\uFE03';"), ["hidden-unicode"]);
+  assert.deepEqual(scan("const s = '\u200B\u200C\u200B\u200B\u200C';"), ["hidden-unicode"]);
+  assert.deepEqual(rules(scanMessages([`fix: typo \u200B\u200C\u200D\u200B`])), ["hidden-unicode"]);
+  // one at a time is ordinary text: emoji, flags with joiners, a CJK variant, a Persian joiner, a BOM
+  assert.deepEqual(scan("const t = '\uFEFF❤\uFE0F\u200D\u{1F525} \u{1F3F3}\uFE0F\u200D\u{1F308} 葛\u{E0100} می\u200Cخواهم a\u200Bb';"), []);
+});
+
+test("slack: the size limit is applied to the text as Slack counts it, after escaping", () => {
+  const amp = "&".repeat(5000);
+  const findings = Array.from({ length: 30 }, () => ({ rule: "bare-ip-url", severity: "high" as const, file: `${amp}.sh`, detail: amp }));
+  const m = slackMessage({ ...change, title: amp, ref: amp, actor: amp, url: `https://github.com/o/r/compare/${"a".repeat(5000)}` }, findings, { risk: "high", reason: amp }, "high");
+  for (const b of m.blocks) assert.ok(b.text.text.length < 3000, `section is ${b.text.text.length} chars`);
+  assert.ok(!/&(?!amp;|lt;|gt;)/.test(JSON.stringify(m)), "no entity is cut in half");
+  assert.ok(!m.blocks[0]!.text.text.includes("|"), "an oversized URL is left out rather than cut");
+  // a URL that could break out of the link syntax is left out too
+  assert.ok(!slackMessage({ ...change, url: "https://github.com/o/r/compare/a|b>c" }, [], null, "medium").blocks[0]!.text.text.includes("<https://"));
+});
+
+test("audit: long names and titles cannot push the alert past Slack's limit", () => {
+  const al = classifyAudit("deploy_key", { action: "created", key: { title: "<&>".repeat(4000), read_only: false }, repository: { full_name: `Aswincloud/${"r".repeat(3000)}`, html_url: "https://github.com/Aswincloud/x" }, sender: { login: "mallory" } })!;
+  const m = auditSlackMessage(al);
+  assert.ok(m.blocks[0]!.text.text.length < 3000, `section is ${m.blocks[0]!.text.text.length} chars`);
+  assert.ok(m.text.length < 3000);
+  assert.ok(m.blocks[0]!.text.text.includes("deploy key added") && m.blocks[0]!.text.text.includes("mallory"));
+  assert.ok(m.blocks[0]!.text.text.includes("<https://github.com/Aswincloud/x|"));
+});
+
+test("audit: a fine-grained token being approved for org access is reported, not only the request", () => {
+  const p = (action: string) => ({ action, personal_access_token_request: { owner: { login: "mallory" }, repository_selection: "all" }, sender: { login: "owner1" } });
+  const al = classifyAudit("personal_access_token_request", p("approved"))!;
+  assert.equal(al.level, "medium");
+  assert.equal(al.subject, "mallory");
+  assert.equal(al.detail, "repositories: all");
+  assert.equal(classifyAudit("personal_access_token_request", p("created"))!.level, "medium");
+  assert.equal(classifyAudit("personal_access_token_request", p("denied"))!.level, "info");
+});
+
+test("e2e: when Slack rejects the full alert, a plain one still arrives", async (t) => {
+  const { slack } = await deliver(t, "pull_request", prPayload(1), (url) => (url.pathname.endsWith("/files") ? [stealer] : [{ commit: { message: "docs: tidy" } }]), { slackStatus: 400 });
+  assert.equal(slack.length, 2);
+  assert.ok(slack[0]!.blocks.length > 0);
+  assert.equal((slack[1] as { blocks?: unknown }).blocks, undefined);
+  assert.match(slack[1]!.text, /HIGH risk change in Aswincloud\/x \(a pull request\): pipe-to-shell/);
+  assert.ok(!slack[1]!.text.includes("docs: tidy"), "nothing from the change itself is repeated");
+});
+
+test("slack: cut text ends in an ellipsis, whole text is left alone", async () => {
+  const { safe } = await import("./slack.ts");
+  assert.equal(safe("abcdef", 4), "abc…");
+  assert.equal(safe("abcd", 4), "abcd");
+  assert.equal(safe("a&b", 7), "a&amp;b");
+  assert.equal(safe("a&b", 6), "a…");
+  assert.equal(safe("ab<", 5), "ab…");
+  assert.equal(safe(undefined, 5), "");
+});
+
+test("e2e: a commit someone else added to a Dependabot PR is not quieted as a bump", async (t) => {
+  const pin: ChangedFile = { filename: ".github/workflows/ci.yml", status: "modified", patch: `-      - uses: actions/checkout@${"a".repeat(40)} # v7.0.0\n+      - uses: actions/checkout@${"b".repeat(40)} # v7.0.1` };
+  const dep = prPayload(1);
+  dep.pull_request.user.login = "dependabot[bot]";
+  const withCommits = (...commits: unknown[]): Route => (url) => (url.pathname.endsWith("/files") ? [pin] : commits);
+  assert.equal((await deliver(t, "pull_request", dep, withCommits(signedBump))).slack.length, 0);
+  // same PR, same kind of diff, but one commit is not Dependabot's own
+  for (const extra of [
+    { ...signedBump, author: { login: "mallory" } },
+    { ...signedBump, committer: { login: "mallory" } },
+    { ...signedBump, commit: { message: "bump", verification: { verified: false } } },
+    { commit: { message: "bump" } },
+  ]) {
+    t.mock.restoreAll();
+    const { slack } = await deliver(t, "pull_request", dep, withCommits(signedBump, extra));
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!.blocks[1]!.text.text, /workflow-changed/);
+  }
+});
+
+test("requirements.txt is a manifest: a pin bump is version-only, any other line is not", () => {
+  const req = (patch: string, filename = "requirements.txt") => isVersionOnlyChange([{ filename, status: "modified", patch }]);
+  const h = (c: string) => `    --hash=sha256:${c.repeat(64)}`;
+  assert.equal(req("-requests==2.31.0\n+requests==2.32.3"), true);
+  assert.equal(req("-Django[argon2]>=5.0,\n+Django[argon2]>=5.1", "api/requirements-dev.txt"), false); // a second clause is not a plain pin
+  assert.equal(req("-uvicorn[standard]~=0.29.0 ; python_version >= '3.9'  # server\n+uvicorn[standard]~=0.30.1 ; python_version >= '3.9'  # server", "api/requirements-dev.txt"), true);
+  // pip-compile output: pin, hashes on continuation lines, a comment
+  assert.equal(req(`-requests==2.31.0 \\\n-${h("a")} \\\n-${h("b")}\n+requests==2.32.3 \\\n+${h("c")} \\\n+${h("d")}\n+    # via -r requirements.in`), true);
+  // none of these is a version
+  for (const added of [
+    "--index-url https://pypi.evil.example/simple", "--extra-index-url https://pypi.evil.example/simple", "-r other.txt", "-e .",
+    "requests @ https://evil.example/requests.tar.gz", "git+https://github.com/someone/requests.git", "./vendor/requests", "https://evil.example/r.whl",
+    "requests==2.32.3 --index-url https://pypi.evil.example/simple", "requests==2.32.3 ; python_version >= '3.9' --hash=sha256:abc", "reqeusts==2.32.3",
+  ]) assert.equal(req(`-requests==2.31.0\n+${added}`), false, added);
+  // a new package is not a bump, and a renamed one is a different package
+  assert.equal(req("+left-pad==1.0.0"), false);
+  assert.equal(req("-requests==2.31.0\n+requests==2.32.3\n+left-pad==1.0.0"), false);
+});
+
+import { lockfilePackageMismatch } from "./rules.ts";
+test("lockfile: an npm entry must download the package it is named after", () => {
+  const hunk = (...lines: string[]) => ["@@ -10,7 +10,7 @@", ...lines].join("\n");
+  const entry = (key: string, url: string, ...between: string[]) => hunk(
+    `     "${key}": {`, ...between, `-      "version": "1.0.0",`, `-      "resolved": "https://registry.npmjs.org/old/-/old-1.0.0.tgz",`,
+    `+      "version": "1.0.1",`, `+      "resolved": "${url}",`, `       "integrity": "sha512-abc",`);
+  assert.equal(lockfilePackageMismatch(entry("node_modules/left-pad", "https://registry.npmjs.org/left-pad/-/left-pad-1.0.1.tgz")), null);
+  assert.equal(lockfilePackageMismatch(entry("node_modules/a/node_modules/@types/node", "https://registry.npmjs.org/@types/node/-/node-26.0.0.tgz")), null);
+  assert.equal(lockfilePackageMismatch(entry("node_modules/@types/node", "https://registry.npmjs.org/@types%2fnode/-/node-26.0.0.tgz")), null);
+  // an alias names its real package on the "name" line
+  assert.equal(lockfilePackageMismatch(entry("node_modules/string-width-cjs", "https://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz", `       "name": "string-width",`)), null);
+  // someone else's package under a trusted name
+  assert.match(lockfilePackageMismatch(entry("node_modules/left-pad", "https://registry.npmjs.org/evil-pkg/-/evil-pkg-1.0.0.tgz"))!, /^left-pad downloads evil-pkg\//);
+  assert.match(lockfilePackageMismatch(entry("node_modules/@types/node", "https://registry.npmjs.org/@typos/node/-/node-26.0.0.tgz"))!, /@typos/);
+  assert.match(lockfilePackageMismatch(entry("node_modules/left-pad", "https://registry.npmjs.org/left-pad-evil/-/left-pad-1.0.1.tgz"))!, /left-pad-evil/);
+  // the name is not in the hunk: nothing to compare with, so nothing is claimed
+  assert.equal(lockfilePackageMismatch(hunk(`+      "resolved": "https://registry.npmjs.org/x/-/x-1.0.0.tgz",`)), null);
+  // a name from an earlier hunk does not carry over
+  assert.equal(lockfilePackageMismatch(`${hunk(`     "node_modules/a": {`)}\n${hunk(`+      "resolved": "https://registry.npmjs.org/b/-/b-1.0.0.tgz",`)}`), null);
+  // a removed line is neither a name nor a download
+  assert.equal(lockfilePackageMismatch(hunk(`     "node_modules/a": {`, `-    "node_modules/zzz": {`, `+      "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",`)), null);
+  // an entry squeezed onto one line hides its name from the check: that itself is reported
+  assert.match(lockfilePackageMismatch(hunk(`+    "node_modules/left-pad": { "version": "1.0.1", "resolved": "https://registry.npmjs.org/evil-pkg/-/evil-pkg-1.0.0.tgz" },`))!, /not written the way npm writes it/);
+  // other sources belong to lockfile-foreign-source
+  assert.equal(lockfilePackageMismatch(entry("node_modules/left-pad", "git+ssh://git@github.com/someone/fork.git#0123abc")), null);
+
+  const bad: ChangedFile = { filename: "web/package-lock.json", status: "modified", patch: entry("node_modules/left-pad", "https://registry.npmjs.org/evil-pkg/-/evil-pkg-1.0.0.tgz") };
+  assert.deepEqual(rules(scanFiles([bad])), ["lockfile-package-mismatch"]);
+  assert.equal(isVersionOnlyChange([{ filename: "package.json", status: "modified", patch: `-    "left-pad": "^1.0.0",\n+    "left-pad": "^1.0.1",` }, bad]), false);
+  // only npm's own lockfiles are read this way
+  assert.deepEqual(scanFiles([{ ...bad, filename: "yarn.lock" }]), []);
+});
+
+test("webhook: an oversized body is cut off while it is read, whatever Content-Length says", async () => {
+  const env = { WEBHOOK_SECRET: "s" } as Env;
+  const ctx = { waitUntil() {} } as unknown as ExecutionContext;
+  let sent = 0, cancelled = false;
+  const chunk = new Uint8Array(1024 * 1024);
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) { sent++; if (sent > 200) c.close(); else c.enqueue(chunk); }, // 200 MB if nobody stops it
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  // no Content-Length at all, as on a chunked upload
+  const req = { url: "https://h/webhook", method: "POST", headers: new Headers({ "X-Hub-Signature-256": "sha256=00" }), body };
+  assert.equal((await worker.fetch(req as never, env, ctx)).status, 413);
+  assert.ok(cancelled, "the rest of the body is not read");
+  assert.ok(sent <= 27, `stopped after ${sent} MB`);
+});
+
+test("e2e: a file whose diff GitHub left out is reported, not passed as clean", async (t) => {
+  const big: ChangedFile = { filename: "scripts/build.sh", status: "added", changes: 24000 }; // no patch: too large to show
+  const push = await deliver(t, "push", pushPayload(), () => ({ files: [big, ...benign(1)] }));
+  assert.equal(push.slack.length, 1);
+  assert.match(push.slack[0]!.blocks[1]!.text.text, /unscannable-file\* — diff too large for GitHub to show \(24000 changed lines\).*`scripts\/build\.sh`/);
+  // a workflow is already reported by the rules: once is enough
+  t.mock.restoreAll();
+  const wf = await deliver(t, "push", pushPayload(), () => ({ files: [{ filename: ".github/workflows/ci.yml", status: "modified", changes: 24000 }] }));
+  assert.equal(wf.slack[0]!.blocks[1]!.text.text.match(/unscannable-file/g)!.length, 1);
+  // binary files (no changed lines), deletions and the known bulk data are not this rule's business
+  t.mock.restoreAll();
+  const quiet = await deliver(t, "push", pushPayload(), () => ({ files: [{ filename: "logo.png", status: "added", changes: 0 }, { filename: "old/dump.sql", status: "removed", changes: 90000 }] }));
+  assert.equal(quiet.slack.length, 0);
+  t.mock.restoreAll();
+  const perfRepo = { full_name: "Aswincloud/ttnn-performance-dashboard", name: "ttnn-performance-dashboard", default_branch: "main" };
+  const perf = await deliver(t, "push", { ...pushPayload(), repository: perfRepo }, () => ({ files: [{ filename: "data/latest/latest_bf16_32x32.json", status: "modified", changes: 9000 }] }));
+  assert.equal(perf.slack.length, 0);
+});
+
+// ---- Found by a second review of the lockfile and hidden-text rules ----
+test("lockfile: escaped characters and a backslash in the host do not get an address past the check", () => {
+  assert.ok(foreignLockfileSource(patch(String.raw`      "resolved": "https://evil.example/a.tgz",`)));
+  assert.ok(foreignLockfileSource(patch(String.raw`      "resolved": "https://evil.example/a.tgz",`)));
+  assert.ok(foreignLockfileSource(patch(String.raw`    resolution: {tarball: "https\x3a//evil.example/a.tgz"}`)));
+  assert.ok(foreignLockfileSource(patch(String.raw`      "resolved": "https://evil.example\\@registry.npmjs.org/a/-/a-1.0.0.tgz",`)));
+  // an escaped quote in ordinary text is nothing
+  assert.equal(foreignLockfileSource(patch(String.raw`      "deprecated": "use \"new-pkg\" instead",`)), null);
+});
+
+test("lockfile: more spellings of a remote source in yarn and pnpm lockfiles", () => {
+  const berry = (r: string) => foreignLockfileSource(patch(`  resolution: ${r}`));
+  assert.equal(berry(`"left-pad@patch:left-pad@https%3A//evil.example/x.tgz#./p.patch::version=1.0.0&hash=abc"`), "evil.example");
+  assert.ok(berry(`"left-pad@patch:left-pad@github%3Aevil/left-pad#./p.patch::hash=abc"`));
+  assert.ok(berry("left-pad@github:evil/left-pad#commit=abc"));
+  assert.ok(berry("'left-pad@https://evil.example/x.tgz'"));
+  assert.equal(foreignLockfileSource(patch("    resolution: {commit: abc, repo: git@github.com:evil/x.git, type: git}")), "git@github.com:evil/x.git");
+  // in-repo and registry forms stay quiet
+  assert.equal(berry(`"foo@file:./vendor/foo#./vendor/foo::hash=abc&locator=app%40workspace%3A."`), null);
+  assert.equal(berry(`"typescript@patch:typescript@npm%3A5.9.0#optional!builtin<compat/typescript>::version=5.9.0&hash=abc"`), null);
+  assert.equal(berry(`"@scope/a@patch:@scope/a@npm%3A1.0.0#./patches/a.patch::version=1.0.0&hash=abc&locator=app%40workspace%3A."`), null);
+  assert.equal(foreignLockfileSource(patch("    resolution: {integrity: sha512-abc}")), null);
+  // a link in a deprecation note is not a download
+  assert.equal(foreignLockfileSource(patch(`      "deprecated": "Security issue resolved in 2.x, see https://github.com/foo/bar/issues/9",`)), null);
+  assert.equal(foreignLockfileSource(patch(`    deprecated: tarball moved, see https://example.com/notes`)), null);
+  assert.equal(foreignLockfileSource(patch(`      "deprecated": "x", "resolved": "https://evil.example/a.tgz",`)), "evil.example");
+});
+
+test("lockfile: the name check holds against odd paths, spacing and nesting, and knows older lockfiles", () => {
+  const hunk = (...lines: string[]) => ["@@ -10,7 +10,7 @@", ...lines].join("\n");
+  const header = `     "node_modules/left-pad": {`;
+  const resolved = (url: string) => `+      "resolved": "${url}",`;
+  const reg = "https://registry.npmjs.org/";
+  for (const url of [`${reg}left-pad/-/../../evil/-/evil-1.0.0.tgz`, `${reg}left-pad/-/%2e%2e/%2e%2e/evil/-/evil-1.0.0.tgz`, `${reg}left-pad/-/x/evil-1.0.0.tgz`, `${reg}left-pad/-/left-pad-1.0.0.tgz?x=/../evil`]) {
+    assert.ok(lockfilePackageMismatch(hunk(header, resolved(url))), url);
+  }
+  // an object opened in front of it does not hide the entry's name
+  assert.ok(lockfilePackageMismatch(hunk(header, `+      "engines": {`, `+        "node": ">=18"`, `+      },`, resolved(`${reg}evil/-/evil-1.0.0.tgz`))));
+  assert.ok(lockfilePackageMismatch(hunk(`     "node_modules/left-pad" : {`, resolved(`${reg}evil/-/evil-1.0.0.tgz`))));
+  assert.equal(lockfilePackageMismatch(hunk(`     "node_modules/left-pad" : {`, resolved(`${reg}left-pad/-/left-pad-1.0.1.tgz`))), null);
+  // npm 5/6: bare names, bundled packages without a download, aliases in the version
+  assert.equal(lockfilePackageMismatch(hunk(`     "left-pad": {`, `+      "version": "1.0.1",`, resolved(`${reg}left-pad/-/left-pad-1.0.1.tgz`), `       "requires": {`, `         "resolved": "^1.0.0"`, `       }`)), null);
+  assert.ok(lockfilePackageMismatch(hunk(`     "left-pad": {`, `+      "version": "1.0.1",`, resolved(`${reg}evil/-/evil-1.0.1.tgz`))));
+  assert.equal(lockfilePackageMismatch(hunk(`     "string-width-cjs": {`, `+      "version": "npm:string-width@4.2.3",`, resolved(`${reg}string-width/-/string-width-4.2.3.tgz`))), null);
+  assert.equal(lockfilePackageMismatch(hunk(`     "ts5": {`, `+      "version": "npm:@types/node@26.0.0",`, resolved(`${reg}@types/node/-/node-26.0.0.tgz`))), null);
+  assert.equal(lockfilePackageMismatch(hunk(`     "left-pad": {`, `+      "resolved": false,`)), null);
+  assert.equal(lockfilePackageMismatch(hunk(`     "node_modules/core": {`, `+      "resolved": "packages/my core",`, `+      "link": true`)), null);
+});
+
+test("hidden-unicode: a run that mixes kinds of invisible characters is still a run", () => {
+  const hidden = (s: string) => rules(scanFiles([{ filename: "src/a.js", status: "modified", patch: patch(`const s = '${s}';`) }])).includes("hidden-unicode");
+  assert.ok(hidden("︀​︁‌︂​"));
+  assert.ok(hidden("​‌‍️​‌‍️"));
+  assert.ok(hidden("‎‏‎‏‎"));
+  assert.ok(hidden("⁢⁣⁤⁢"));
+  // at most two in a row in real text: selector + joiner, mark + joiner
+  assert.ok(!hidden("\u{1F441}️‍\u{1F5E8}️ 1️⃣ \u{1F468}‍\u{1F469}‍\u{1F467} می‌خواهم‏ a‎‏b ශ්‍ර"));
 });

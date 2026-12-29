@@ -13,10 +13,11 @@ import type { AiBinding, AiVerdict } from "./ai.ts";
 import { GATE_REVIEW, reviewDiff, type ClaudeEnv, type ReviewOptions } from "./claude.ts";
 import {
   conclude, decide, enforcing, findApproval, gateConfigured, gateJob, gateToken, isGenuineDependabot, isMergeQueuePush,
-  runMergeGroupJob, setCheck, summary, type GateEnv, type GateJob, type PrCommit,
+  runMergeGroupJob, setCheck, summary, unreadableFiles, type GateEnv, type GateJob, type PrCommit,
 } from "./gate.ts";
 import { appJwt, importPkcs8, mintInstallationToken } from "./github.ts";
 import { AUDIT_EVENTS, auditSlackMessage, classifyAudit } from "./audit.ts";
+import { code, link, safe } from "./slack.ts";
 
 export interface Env extends GateEnv {
   WEBHOOK_SECRET: string;
@@ -50,6 +51,8 @@ interface Change {
   partial?: string;
   /** Push to the default branch whose messages name a PR ("(#12)") that GitHub does not confirm: why. */
   prUnconfirmed?: string;
+  /** Pull requests only: the commits, with who made and signed each. */
+  commits?: PrCommit[];
 }
 
 async function readToken(env: Env, repo: string): Promise<string> {
@@ -128,7 +131,7 @@ async function loadPr(token: string, repoFull: string, pr: any): Promise<{ chang
     commits,
     change: {
       kind: "pull_request", repo: repoFull, title: `PR #${pr.number}: ${pr.title}`, url: pr.html_url,
-      actor: pr.user?.login ?? "?", ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...commits.map((c) => c.commit.message)], files, partial,
+      actor: pr.user?.login ?? "?", ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...commits.map((c) => c.commit.message)], files, partial, commits,
     },
   };
 }
@@ -207,13 +210,6 @@ export function buildDiff(files: ChangedFile[]): string {
   return files.map((f) => `--- ${f.filename} (${f.status})\n${f.patch ?? "[no textual diff]"}`).join("\n");
 }
 
-const escapeSlack = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
-// Attacker-chosen text (file names, titles, branch names): bounded, escaped,
-// and unable to close the code span it is shown in.
-const safe = (s: string, n: number) => escapeSlack(clip(String(s ?? ""), n));
-const code = (s: string, n: number) => `\`${safe(String(s ?? "").replace(/`/g, "'"), n)}\``;
-
 // Slack rejects a section whose text is over 3000 characters, which would drop
 // the whole alert. Stay well under it whatever the change contains.
 const SECTION_BUDGET = 2800;
@@ -236,7 +232,7 @@ export function slackMessage(c: Change, findings: Finding[], ai: AiVerdict | nul
     text: `${icon} ${level.toUpperCase()} risk change in ${safe(c.repo, 150)}`,
     blocks: [
       // verbatim: Slack must not turn a raw "@channel" in a PR title or file name into a ping.
-      { type: "section", text: { type: "mrkdwn", verbatim: true, text: `${icon} *${level.toUpperCase()} risk* — <${c.url}|${safe(c.repo, 150)} ${safe(c.title, 300)}>\nby *${safe(c.actor, 80)}* on ${code(c.ref, 200)}` } },
+      { type: "section", text: { type: "mrkdwn", verbatim: true, text: `${icon} *${level.toUpperCase()} risk* — ${link(c.url, `${safe(c.repo, 150)} ${safe(c.title, 300)}`)}\nby *${safe(c.actor, 80)}* on ${code(c.ref, 200)}` } },
       { type: "section", text: { type: "mrkdwn", verbatim: true, text: [...lines, aiLine].join("\n") } },
     ],
   };
@@ -262,13 +258,27 @@ async function postSlack(env: Env, message: unknown): Promise<number> {
   return status;
 }
 
+/** A 4xx other than rate limiting: Slack will not take this message, however often it is sent. */
+const rejected = (status: number) => status >= 400 && status < 500 && status !== 429;
+
+/**
+ * The alert reduced to plain text with nothing from the change in it but the
+ * repository name and our own rule names: sent when Slack rejects the full one.
+ */
+export function plainAlert(c: Pick<Change, "repo" | "kind">, findings: Finding[], level: "high" | "medium") {
+  const names = [...new Set(findings.map((f) => f.rule))].slice(0, 12).map((r) => safe(r, 60)).join(", ");
+  const what = c.kind === "pull_request" ? "a pull request" : "a push";
+  return { text: `${level === "high" ? ":rotating_light:" : ":warning:"} ${level.toUpperCase()} risk change in ${safe(c.repo, 150)} (${what}): ${names}. Slack rejected the full alert; the details are in the Worker log.` };
+}
+
 // Org-level security events (member/owner changes, repos going public, rulesets
 // deleted, protections turned off, secret alerts...). See audit.ts.
 async function processAudit(env: Env, event: string, payload: unknown): Promise<void> {
   const al = classifyAudit(event, payload);
   console.log(JSON.stringify({ event: "audit", github_event: event, level: al?.level ?? null, what: al?.what, subject: al?.subject, actor: al?.actor }));
   if (!al || al.level === "info") return;
-  const status = await postSlack(env, auditSlackMessage(al));
+  let status = await postSlack(env, auditSlackMessage(al));
+  if (rejected(status)) status = await postSlack(env, { text: `${al.level === "high" ? ":rotating_light:" : ":warning:"} ${al.level.toUpperCase()} org event (${safe(event, 60)}). Slack rejected the full alert; the details are in the Worker log.` });
   if (status < 200 || status > 299) console.log(JSON.stringify({ event: "slack_failed", status, github_event: event, what: al.what }));
 }
 
@@ -286,6 +296,15 @@ async function analyze(env: Env, c: Change, opts: ReviewOptions = {}): Promise<A
   const findings = [...scanFiles(c.files), ...scanMessages(c.messages), ...scanBranch(c.ref), ...directPushFindings(c)];
   // We could not see the whole change: say so instead of implying it is clean.
   if (c.partial) findings.push({ rule: "partial-scan", severity: "medium", file: "(diff)", detail: c.partial });
+  // GitHub leaves out the diff of a very large file. Then nothing read it, neither
+  // the rules nor the AI, whatever kind of file it is: say so (scanFiles already
+  // does for workflows and manifests).
+  const unread = new Set(unreadableFiles(c.files, c.repo).map((u) => u.file));
+  for (const f of c.files) {
+    if (f.patch !== undefined || !(f.changes ?? 0) || f.status === "removed" || !unread.has(f.filename)) continue;
+    if (findings.some((x) => x.rule === "unscannable-file" && x.file === f.filename)) continue;
+    findings.push({ rule: "unscannable-file", severity: "medium", file: f.filename, detail: `diff too large for GitHub to show (${f.changes} changed lines); nothing could read it` });
+  }
   let ai: AiVerdict | null = null;
   let aiModel: string | null = null;
   if (c.files.length) ({ verdict: ai, model: aiModel } = await reviewDiff(env, c.title, buildDiff(c.files), undefined, opts));
@@ -296,18 +315,24 @@ async function analyze(env: Env, c: Change, opts: ReviewOptions = {}): Promise<A
 /** Log the scan and alert Slack when it found something. */
 async function report(env: Env, c: Change, { findings, ai, aiModel }: Analysis): Promise<void> {
   let level = worst(findings);
-  // Quiet genuine Dependabot version bumps: real dependabot[bot] author (GitHub's
-  // user.login, not a branch name), version-only diff, no high finding, AI not
-  // worried. Anything else in a Dependabot PR still alerts.
-  // Covers both the PR and the branch push Dependabot makes for it. A push only
-  // counts when it is to a dependabot/* branch (never the default branch).
-  const dependabotBump = c.actor === "dependabot[bot]" && level !== "high" && !c.partial
-    && (c.kind === "pull_request" || (c.kind === "push" && !c.toDefault && c.ref.startsWith("refs/heads/dependabot/")))
-    && (!ai || ai.risk === "low") && isVersionOnlyChange(c.files);
+  // Quiet genuine Dependabot version bumps: version-only diff, no high finding,
+  // AI not worried. Anything else in a Dependabot PR still alerts.
+  // - A PR: opened by dependabot[bot] (GitHub's user.login, not a branch name)
+  //   AND every commit made by Dependabot and signed by GitHub. Anyone with
+  //   write access can add a commit to Dependabot's branch; the PR is still "by
+  //   dependabot[bot]", so the author of the PR alone proves nothing.
+  // - The branch push Dependabot makes for it: pushed by dependabot[bot] to a
+  //   dependabot/* branch (never the default branch).
+  const versionOnly = c.kind === "pull_request"
+    ? isGenuineDependabot(c.actor, c.commits ?? [], c.files)
+    : c.kind === "push" && !c.toDefault && c.ref.startsWith("refs/heads/dependabot/") && isVersionOnlyChange(c.files);
+  const dependabotBump = c.actor === "dependabot[bot]" && level !== "high" && !c.partial && (!ai || ai.risk === "low") && versionOnly;
   if (dependabotBump) level = null;
   console.log(JSON.stringify({ event: "scanned", dependabot_bump: dependabotBump || undefined, kind: c.kind, repo: c.repo, ref: c.ref, actor: c.actor, files: c.files.length, level, rules: findings.map((f) => f.rule), ai: ai?.risk ?? null, ai_model: aiModel }));
   if (!level) return;
-  const status = await postSlack(env, slackMessage(c, findings, ai, level));
+  let status = await postSlack(env, slackMessage(c, findings, ai, level));
+  // Slack refused the message itself: an alert that can't be shown in full must still arrive.
+  if (rejected(status)) status = await postSlack(env, plainAlert(c, findings, level));
   if (status < 200 || status > 299) console.log(JSON.stringify({ event: "slack_failed", status, repo: c.repo }));
 }
 
@@ -319,10 +344,9 @@ export function scanFailedMessage(event: string, p: any, reason: string) {
   const what = event === "pull_request" ? `PR #${p?.pull_request?.number ?? "?"}` : `push to ${String(p?.ref ?? "?").replace(/^refs\/(heads|tags)\//, "")}`;
   const url = event === "pull_request" ? p?.pull_request?.html_url : p?.compare;
   const subject = `${safe(repo, 150)} ${safe(what, 200)}`;
-  const link = typeof url === "string" && url.startsWith("https://github.com/") ? `<${url}|${subject}>` : subject;
   return {
     text: `:warning: Scan FAILED for ${safe(repo, 150)}`,
-    blocks: [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: `:warning: *Scan FAILED* — ${link} by *${safe(String(p?.sender?.login ?? "?"), 80)}* was NOT scanned; review it by hand.\n_${safe(reason, 200)}_` } }],
+    blocks: [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: `:warning: *Scan FAILED* — ${link(url, subject)} by *${safe(String(p?.sender?.login ?? "?"), 80)}* was NOT scanned; review it by hand.\n_${safe(reason, 200)}_` } }],
   };
 }
 
@@ -373,7 +397,7 @@ async function loadCommit(token: string, repoFull: string, pr: any, sha: string)
     commits: cmp.commits,
     change: {
       kind: "pull_request", repo: repoFull, title: `PR #${pr.number}: ${pr.title}`, url: pr.html_url, actor: pr.user?.login ?? "?",
-      ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...cmp.commits.map((c) => c.commit.message)], files, partial: gaps.join("; ") || undefined,
+      ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...cmp.commits.map((c) => c.commit.message)], files, partial: gaps.join("; ") || undefined, commits: cmp.commits,
     },
   };
 }
@@ -474,6 +498,32 @@ export async function runGateJob(env: Env, job: GateJob, attempt: number): Promi
 // GitHub caps webhook payloads at 25 MB.
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 
+/**
+ * The request body as text, or null once it passes `max` bytes. Content-Length
+ * is only what the sender claims (and is absent on a chunked upload), so the
+ * bytes are counted as they arrive and the rest is never read.
+ */
+async function readBody(req: Request, max: number): Promise<string | null> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) { all.set(c, at); at += c.byteLength; }
+  return new TextDecoder().decode(all);
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
@@ -483,7 +533,8 @@ export default {
     const signature = req.headers.get("X-Hub-Signature-256");
     if (!signature) return new Response("bad signature", { status: 401 });
     if (Number(req.headers.get("Content-Length") ?? 0) > MAX_BODY_BYTES) return new Response("payload too large", { status: 413 });
-    const body = await req.text();
+    const body = await readBody(req, MAX_BODY_BYTES);
+    if (body === null) return new Response("payload too large", { status: 413 });
     if (!(await verifySignature(env.WEBHOOK_SECRET, body, signature))) {
       return new Response("bad signature", { status: 401 });
     }
