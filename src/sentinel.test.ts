@@ -772,3 +772,94 @@ test("hidden-unicode: bidi controls and invisible tag characters are flagged; or
   assert.deepEqual(rules(scanMessages(["docs: tidy", `fix: typo${tags}`])), ["hidden-unicode"]);
   assert.deepEqual(scanMessages(["fix: שלום ❤\uFE0F (#12)"]), []);
 });
+
+test("lockfile: a registry address earlier on the line does not vouch for a later one", () => {
+  // JSON does not care about line breaks, so one line can hold several values.
+  assert.equal(foreignLockfileSource(patch(`    "node_modules/w": { "homepage": "https://registry.npmjs.org/w", "resolved": "https://evil.example/w.tgz" },`)), "evil.example");
+  assert.equal(foreignLockfileSource(patch(`    "node_modules/w": {"resolved": "https://registry.npmjs.org/w/-/w-1.0.0.tgz"}, "node_modules/x": {"resolved": "https://evil.example/x.tgz"}`)), "evil.example");
+  assert.equal(foreignLockfileSource(patch(`    "node_modules/w": { "resolved": "https://registry.npmjs.org/w/-/w-1.0.0.tgz", "integrity": "sha512-abc" },`)), null);
+});
+
+test("lockfile: remote sources that are not written as a URL are flagged; workspace paths are not", () => {
+  assert.equal(foreignLockfileSource(patch(`      "resolved": "github:someone/fork#0123abc",`)), "github:someone/fork#0123abc");
+  assert.equal(foreignLockfileSource(patch(`      "resolved": "git@github.com:someone/fork.git",`)), "git@github.com:someone/fork.git");
+  assert.equal(foreignLockfileSource(patch(`    resolution: {commit: 0123abc, repo: https://github.com/someone/fork.git, type: git}`)), "github.com");
+  // npm workspaces and local packages: the code is in this repository, so it is in the diff
+  assert.equal(foreignLockfileSource(patch(`      "resolved": "packages/core",`, `      "link": true`)), null);
+  assert.equal(foreignLockfileSource(patch(`      "resolved": "file:../shared",`)), null);
+  // a package that merely has one of the words in its name
+  assert.equal(foreignLockfileSource(patch(`    "node_modules/get-npm-tarball-url": {`, `      "tarball-fs": "2.1.0",`, `    resolution: {integrity: sha512-abc}`)), null);
+});
+
+test("lockfile: Yarn 2+ resolutions are read too", () => {
+  const berry = (r: string) => foreignLockfileSource(patch(`  resolution: "${r}"`));
+  assert.equal(berry("tsx@npm:4.0.0"), null);
+  assert.equal(berry("@types/node@npm:26.0.0"), null);
+  assert.equal(berry("web@workspace:packages/web"), null);
+  assert.equal(berry("typescript@patch:typescript@npm%3A5.9.0#optional!builtin<compat/typescript>::version=5.9.0&hash=abc"), null);
+  assert.equal(berry("w@https://evil.example/w.tgz"), "evil.example");
+  assert.equal(berry("@scope/w@https://github.com/someone/fork.git#commit=0123abc"), "github.com");
+  assert.equal(berry("w@npm:1.0.0::__archiveUrl=https%3A%2F%2Fevil.example%2Fw.tgz"), "evil.example");
+  assert.equal(berry("w@npm:1.0.0::__archiveUrl=https%3A%2F%2Fregistry.npmjs.org%2Fw%2F-%2Fw-1.0.0.tgz"), null);
+  assert.deepEqual(rules(scanFiles([{ filename: "yarn.lock", status: "modified", patch: patch(`  resolution: "w@https://evil.example/w.tgz"`) }])), ["lockfile-foreign-source"]);
+});
+
+test("hidden-unicode: runs of variation selectors or zero-width characters (data hidden in an 'empty' string) are flagged", () => {
+  const scan = (line: string) => rules(scanFiles([{ filename: "src/a.js", status: "modified", patch: patch(line) }]));
+  const hide = (text: string, base: number) => [...text].map((ch) => String.fromCodePoint(base + ch.charCodeAt(0))).join("");
+  assert.deepEqual(scan(`const s = '${hide("fetch(x)", 0xe0100)}';`), ["hidden-unicode"]);
+  assert.deepEqual(scan("const s = '\uFE01\uFE02\uFE03';"), ["hidden-unicode"]);
+  assert.deepEqual(scan("const s = '\u200B\u200C\u200B\u200B\u200C';"), ["hidden-unicode"]);
+  assert.deepEqual(rules(scanMessages([`fix: typo \u200B\u200C\u200D\u200B`])), ["hidden-unicode"]);
+  // one at a time is ordinary text: emoji, flags with joiners, a CJK variant, a Persian joiner, a BOM
+  assert.deepEqual(scan("const t = '\uFEFF❤\uFE0F\u200D\u{1F525} \u{1F3F3}\uFE0F\u200D\u{1F308} 葛\u{E0100} می\u200Cخواهم a\u200Bb';"), []);
+});
+
+test("slack: the size limit is applied to the text as Slack counts it, after escaping", () => {
+  const amp = "&".repeat(5000);
+  const findings = Array.from({ length: 30 }, () => ({ rule: "bare-ip-url", severity: "high" as const, file: `${amp}.sh`, detail: amp }));
+  const m = slackMessage({ ...change, title: amp, ref: amp, actor: amp, url: `https://github.com/o/r/compare/${"a".repeat(5000)}` }, findings, { risk: "high", reason: amp }, "high");
+  for (const b of m.blocks) assert.ok(b.text.text.length < 3000, `section is ${b.text.text.length} chars`);
+  assert.ok(!/&(?!amp;|lt;|gt;)/.test(JSON.stringify(m)), "no entity is cut in half");
+  assert.ok(!m.blocks[0]!.text.text.includes("|"), "an oversized URL is left out rather than cut");
+  // a URL that could break out of the link syntax is left out too
+  assert.ok(!slackMessage({ ...change, url: "https://github.com/o/r/compare/a|b>c" }, [], null, "medium").blocks[0]!.text.text.includes("<https://"));
+});
+
+test("audit: long names and titles cannot push the alert past Slack's limit", () => {
+  const al = classifyAudit("deploy_key", { action: "created", key: { title: "<&>".repeat(4000), read_only: false }, repository: { full_name: `Aswincloud/${"r".repeat(3000)}`, html_url: "https://github.com/Aswincloud/x" }, sender: { login: "mallory" } })!;
+  const m = auditSlackMessage(al);
+  assert.ok(m.blocks[0]!.text.text.length < 3000, `section is ${m.blocks[0]!.text.text.length} chars`);
+  assert.ok(m.text.length < 3000);
+  assert.ok(m.blocks[0]!.text.text.includes("deploy key added") && m.blocks[0]!.text.text.includes("mallory"));
+  assert.ok(m.blocks[0]!.text.text.includes("<https://github.com/Aswincloud/x|"));
+});
+
+test("audit: a fine-grained token being approved for org access is reported, not only the request", () => {
+  const p = (action: string) => ({ action, personal_access_token_request: { owner: { login: "mallory" }, repository_selection: "all" }, sender: { login: "owner1" } });
+  const al = classifyAudit("personal_access_token_request", p("approved"))!;
+  assert.equal(al.level, "medium");
+  assert.equal(al.subject, "mallory");
+  assert.equal(al.detail, "repositories: all");
+  assert.equal(classifyAudit("personal_access_token_request", p("created"))!.level, "medium");
+  assert.equal(classifyAudit("personal_access_token_request", p("denied"))!.level, "info");
+});
+
+test("e2e: when Slack rejects the full alert, a plain one still arrives", async (t) => {
+  const { slack } = await deliver(t, "pull_request", prPayload(1), (url) => (url.pathname.endsWith("/files") ? [stealer] : [{ commit: { message: "docs: tidy" } }]), { slackStatus: 400 });
+  assert.equal(slack.length, 2);
+  assert.ok(slack[0]!.blocks.length > 0);
+  assert.equal((slack[1] as { blocks?: unknown }).blocks, undefined);
+  assert.match(slack[1]!.text, /HIGH risk change in Aswincloud\/x \(a pull request\): pipe-to-shell/);
+  assert.ok(!slack[1]!.text.includes("docs: tidy"), "nothing from the change itself is repeated");
+});
+
+test("slack: cut text ends in an ellipsis, whole text is left alone", async () => {
+  const { safe } = await import("./slack.ts");
+  assert.equal(safe("abcdef", 4), "abc…");
+  assert.equal(safe("abcd", 4), "abcd");
+  assert.equal(safe("a&b", 7), "a&amp;b");
+  assert.equal(safe("a&b", 6), "a…");
+  assert.equal(safe("ab<", 5), "ab…");
+  assert.equal(safe(undefined, 5), "");
+});

@@ -93,10 +93,10 @@ const SENSITIVE: [RegExp, string][] = [
   [/(^|\/)(\.npmrc|\.yarnrc(\.yml)?|\.pnpmfile\.cjs|pip\.conf|bunfig\.toml)$/, "package manager config"],
   [/(^|\/)\.gitmodules$/, "git submodule source"],
   [/(^|\/)(\.husky\/|\.githooks\/|\.pre-commit-config\.ya?ml$|lefthook\.ya?ml$)/, "git hook"],
-  [/(^|\/)(\.claude\/|\.mcp\.json$|\.cursor\/|\.vscode\/tasks\.json$)/, "editor or agent config that can run commands"],
+  [/(^|\/)(\.claude\/|\.mcp\.json$|\.cursor\/|\.codex\/|\.gemini\/|\.windsurf\/|\.roo\/|\.vscode\/(tasks|mcp)\.json$)/, "editor or agent config that can run commands"],
   [/(^|\/)(\.devcontainer\/|\.devcontainer\.json$)/, "dev container config that can run commands"],
   // Coding agents work in these repos with commit rights and do what these files say.
-  [/(^|\/)(CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules)$|^\.github\/copilot-instructions\.md$/, "instructions for coding agents"],
+  [/(^|\/)(CLAUDE(\.local)?\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.clinerules)$|(^|\/)\.clinerules\/|^\.github\/(copilot-instructions\.md$|instructions\/)/, "instructions for coding agents"],
 ];
 
 export function sensitiveFiles(files: ChangedFile[]): { file: string; why: string }[] {

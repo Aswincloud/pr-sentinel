@@ -17,6 +17,7 @@ import {
 } from "./gate.ts";
 import { appJwt, importPkcs8, mintInstallationToken } from "./github.ts";
 import { AUDIT_EVENTS, auditSlackMessage, classifyAudit } from "./audit.ts";
+import { code, link, safe } from "./slack.ts";
 
 export interface Env extends GateEnv {
   WEBHOOK_SECRET: string;
@@ -207,13 +208,6 @@ export function buildDiff(files: ChangedFile[]): string {
   return files.map((f) => `--- ${f.filename} (${f.status})\n${f.patch ?? "[no textual diff]"}`).join("\n");
 }
 
-const escapeSlack = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
-// Attacker-chosen text (file names, titles, branch names): bounded, escaped,
-// and unable to close the code span it is shown in.
-const safe = (s: string, n: number) => escapeSlack(clip(String(s ?? ""), n));
-const code = (s: string, n: number) => `\`${safe(String(s ?? "").replace(/`/g, "'"), n)}\``;
-
 // Slack rejects a section whose text is over 3000 characters, which would drop
 // the whole alert. Stay well under it whatever the change contains.
 const SECTION_BUDGET = 2800;
@@ -236,7 +230,7 @@ export function slackMessage(c: Change, findings: Finding[], ai: AiVerdict | nul
     text: `${icon} ${level.toUpperCase()} risk change in ${safe(c.repo, 150)}`,
     blocks: [
       // verbatim: Slack must not turn a raw "@channel" in a PR title or file name into a ping.
-      { type: "section", text: { type: "mrkdwn", verbatim: true, text: `${icon} *${level.toUpperCase()} risk* — <${c.url}|${safe(c.repo, 150)} ${safe(c.title, 300)}>\nby *${safe(c.actor, 80)}* on ${code(c.ref, 200)}` } },
+      { type: "section", text: { type: "mrkdwn", verbatim: true, text: `${icon} *${level.toUpperCase()} risk* — ${link(c.url, `${safe(c.repo, 150)} ${safe(c.title, 300)}`)}\nby *${safe(c.actor, 80)}* on ${code(c.ref, 200)}` } },
       { type: "section", text: { type: "mrkdwn", verbatim: true, text: [...lines, aiLine].join("\n") } },
     ],
   };
@@ -262,13 +256,27 @@ async function postSlack(env: Env, message: unknown): Promise<number> {
   return status;
 }
 
+/** A 4xx other than rate limiting: Slack will not take this message, however often it is sent. */
+const rejected = (status: number) => status >= 400 && status < 500 && status !== 429;
+
+/**
+ * The alert reduced to plain text with nothing from the change in it but the
+ * repository name and our own rule names: sent when Slack rejects the full one.
+ */
+export function plainAlert(c: Pick<Change, "repo" | "kind">, findings: Finding[], level: "high" | "medium") {
+  const names = [...new Set(findings.map((f) => f.rule))].slice(0, 12).map((r) => safe(r, 60)).join(", ");
+  const what = c.kind === "pull_request" ? "a pull request" : "a push";
+  return { text: `${level === "high" ? ":rotating_light:" : ":warning:"} ${level.toUpperCase()} risk change in ${safe(c.repo, 150)} (${what}): ${names}. Slack rejected the full alert; the details are in the Worker log.` };
+}
+
 // Org-level security events (member/owner changes, repos going public, rulesets
 // deleted, protections turned off, secret alerts...). See audit.ts.
 async function processAudit(env: Env, event: string, payload: unknown): Promise<void> {
   const al = classifyAudit(event, payload);
   console.log(JSON.stringify({ event: "audit", github_event: event, level: al?.level ?? null, what: al?.what, subject: al?.subject, actor: al?.actor }));
   if (!al || al.level === "info") return;
-  const status = await postSlack(env, auditSlackMessage(al));
+  let status = await postSlack(env, auditSlackMessage(al));
+  if (rejected(status)) status = await postSlack(env, { text: `${al.level === "high" ? ":rotating_light:" : ":warning:"} ${al.level.toUpperCase()} org event (${safe(event, 60)}). Slack rejected the full alert; the details are in the Worker log.` });
   if (status < 200 || status > 299) console.log(JSON.stringify({ event: "slack_failed", status, github_event: event, what: al.what }));
 }
 
@@ -307,7 +315,9 @@ async function report(env: Env, c: Change, { findings, ai, aiModel }: Analysis):
   if (dependabotBump) level = null;
   console.log(JSON.stringify({ event: "scanned", dependabot_bump: dependabotBump || undefined, kind: c.kind, repo: c.repo, ref: c.ref, actor: c.actor, files: c.files.length, level, rules: findings.map((f) => f.rule), ai: ai?.risk ?? null, ai_model: aiModel }));
   if (!level) return;
-  const status = await postSlack(env, slackMessage(c, findings, ai, level));
+  let status = await postSlack(env, slackMessage(c, findings, ai, level));
+  // Slack refused the message itself: an alert that can't be shown in full must still arrive.
+  if (rejected(status)) status = await postSlack(env, plainAlert(c, findings, level));
   if (status < 200 || status > 299) console.log(JSON.stringify({ event: "slack_failed", status, repo: c.repo }));
 }
 
@@ -319,10 +329,9 @@ export function scanFailedMessage(event: string, p: any, reason: string) {
   const what = event === "pull_request" ? `PR #${p?.pull_request?.number ?? "?"}` : `push to ${String(p?.ref ?? "?").replace(/^refs\/(heads|tags)\//, "")}`;
   const url = event === "pull_request" ? p?.pull_request?.html_url : p?.compare;
   const subject = `${safe(repo, 150)} ${safe(what, 200)}`;
-  const link = typeof url === "string" && url.startsWith("https://github.com/") ? `<${url}|${subject}>` : subject;
   return {
     text: `:warning: Scan FAILED for ${safe(repo, 150)}`,
-    blocks: [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: `:warning: *Scan FAILED* — ${link} by *${safe(String(p?.sender?.login ?? "?"), 80)}* was NOT scanned; review it by hand.\n_${safe(reason, 200)}_` } }],
+    blocks: [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: `:warning: *Scan FAILED* — ${link(url, subject)} by *${safe(String(p?.sender?.login ?? "?"), 80)}* was NOT scanned; review it by hand.\n_${safe(reason, 200)}_` } }],
   };
 }
 

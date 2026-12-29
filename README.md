@@ -26,8 +26,8 @@ Pull requests also get a check that can block the merge: see [Merge gate](#merge
 | `force-push-default` | high | force push to the default branch |
 | `workflow-changed`, `pull-request-target`, `harden-runner-removed`, `hidden-script` | medium | anything touching CI (workflows and `action.yml` files) or adding hidden scripts, including by rename |
 | `shell-network-socket` | medium | bash's `/dev/tcp/…` or `/dev/udp/…` sockets to another host, the usual reverse shell (a port check on localhost is ignored) |
-| `hidden-unicode` | medium | bidirectional control characters (Trojan Source) or invisible Unicode tag characters in added lines, file names, titles or commit messages: text a reviewer cannot see but a compiler or the AI reads |
-| `lockfile-foreign-source` | medium | a JS lockfile entry that downloads from anywhere but the public npm/yarn registry (other host, git URL, tarball) |
+| `hidden-unicode` | medium | bidirectional control characters (Trojan Source), invisible Unicode tag characters, or a run of variation selectors / zero-width characters (a payload hidden in an "empty" string) in added lines, file names, titles or commit messages: text a reviewer cannot see but a compiler or the AI reads |
+| `lockfile-foreign-source` | medium | a JS lockfile entry that downloads from anywhere but the public npm/yarn registry (other host, git URL, tarball, `github:` shorthand, Yarn 2+ `resolution`); every address on the line is checked, and workspace paths inside the repo are fine |
 | `unscannable-file`, `partial-scan` | medium | a workflow / action / `package.json` whose diff GitHub did not return, an existing file renamed into one of those names (its content is not in the diff), or a change too large to fetch in full: reported, never treated as clean |
 | `direct-push-default` | medium | commit on the default branch not from a merged PR (except the App's README refresh). A `(#NN)` in the message only counts when GitHub confirms the commit belongs to a PR merged into that branch |
 | `ai-flag` | from AI | second opinion from Claude through the private LiteLLM gateway; Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) when Claude is unavailable or declines |
@@ -45,6 +45,8 @@ and nothing it says removes a rule finding.
   already in the default branch has no diff and stays quiet.
 - If a scan cannot run at all (GitHub API error, App not installed on the
   repo), Slack gets a "Scan FAILED" notice so the change can be checked by hand.
+- If Slack itself rejects an alert, a plain one-line version (repo and rule names
+  only) is sent instead, so an alert is never lost to formatting.
 
 ## Setup
 
@@ -69,8 +71,8 @@ HIGH and MEDIUM go to Slack; info-level events are only logged.
 | level | events |
 |---|---|
 | high | new owner added or invited; repo made public, deleted or transferred; org renamed; ruleset or branch protection deleted or disabled (a ruleset set to `disabled` or `evaluate` counts, whoever does it); security feature turned off; write deploy key added; secret found (incl. push-protection bypass); this webhook deleted; admin access granted |
-| medium | members, collaborators and teams added or removed; repo created public, renamed, archived or made private; default branch changed; rulesets edited by a human; fine-grained PAT requests; org blocks |
-| info (log only) | private repo created; rulesets edited by our own bots; secret alert resolved; deploy key removed |
+| medium | members, collaborators and teams added or removed; repo created public, renamed, archived or made private; default branch changed; rulesets edited by a human; fine-grained PAT requests and approvals; org blocks |
+| info (log only) | private repo created; rulesets edited by our own bots; secret alert resolved; deploy key removed; PAT request denied or cancelled |
 
 ## Merge gate
 
@@ -91,8 +93,9 @@ A PR is **blocked** when any of these is true:
   Workers AI fallback can alert but never clear a merge;
 - it touches files that decide what runs or who reviews: workflows and actions,
   CODEOWNERS, Dependabot config, `.npmrc` and similar, `.gitmodules`, git hooks
-  (`.husky/`, `.githooks/`, pre-commit, lefthook), dev containers, agent config and
-  agent instruction files (`CLAUDE.md`, `AGENTS.md`, Copilot instructions, ...).
+  (`.husky/`, `.githooks/`, pre-commit, lefthook), dev containers, agent config
+  (`.claude/`, `.cursor/`, `.codex/`, `.gemini/`, MCP config, ...) and agent instruction files
+  (`CLAUDE.md`, `AGENTS.md`, Copilot instructions, ...).
   Real Dependabot version bumps (every commit made and signed by GitHub, only
   versions changed) are exempt from this one.
 

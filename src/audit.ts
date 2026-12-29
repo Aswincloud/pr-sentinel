@@ -2,6 +2,8 @@
 // webhook is our feed). Pure classification: event + payload -> alert or null.
 // "info" is logged only; "medium" and "high" go to Slack.
 
+import { link, safe } from "./slack.ts";
+
 export type AuditLevel = "high" | "medium" | "info";
 
 export interface AuditAlert {
@@ -135,8 +137,16 @@ export function classifyAudit(event: string, p: any): AuditAlert | null {
       return null;
     }
     case "personal_access_token_request":
-      if (action === "created") return a("medium", "fine-grained token requested org access", p.personal_access_token_request?.owner?.login ?? actor, actor);
+    {
+      const req = p.personal_access_token_request ?? {};
+      const owner = req.owner?.login ?? actor;
+      const scope = req.repository_selection ? `repositories: ${req.repository_selection}` : undefined;
+      if (action === "created") return a("medium", "fine-grained token requested org access", owner, actor, undefined, scope);
+      // The moment the token starts to work, and the step an attacker with an owner session takes for their own token.
+      if (action === "approved") return a("medium", "fine-grained token APPROVED for org access", owner, actor, undefined, scope);
+      if (action === "denied" || action === "cancelled") return a("info", `fine-grained token request ${action}`, owner, actor);
       return null;
+    }
     case "org_block":
       if (action === "blocked") return a("medium", "user blocked from org", p.blocked_user?.login ?? "?", actor);
       return null;
@@ -147,15 +157,15 @@ export function classifyAudit(event: string, p: any): AuditAlert | null {
   return null;
 }
 
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
+// Every field is bounded as well as escaped: names and titles in these events
+// are free text, and Slack drops a message whose section is over 3000 characters.
 export function auditSlackMessage(al: AuditAlert) {
   const icon = al.level === "high" ? ":rotating_light:" : ":warning:";
-  const head = `${icon} *${al.level.toUpperCase()}* org event: *${esc(al.what)}*`;
-  const subject = al.url ? `<${al.url}|${esc(al.subject)}>` : esc(al.subject);
-  const body = [`${subject}`, `by *${esc(al.actor)}*`, al.detail ? `_${esc(al.detail)}_` : ""].filter(Boolean).join("  ·  ");
+  const what = safe(al.what, 300), who = safe(al.subject, 300), actor = safe(al.actor, 80);
+  const head = `${icon} *${al.level.toUpperCase()}* org event: *${what}*`;
+  const body = [link(al.url, who), `by *${actor}*`, al.detail ? `_${safe(al.detail, 400)}_` : ""].filter(Boolean).join("  ·  ");
   return {
-    text: esc(`${al.level.toUpperCase()} org event: ${al.what} (${al.subject}) by ${al.actor}`),
+    text: `${al.level.toUpperCase()} org event: ${what} (${who}) by ${actor}`,
     // verbatim: Slack must not auto-link a raw "@here" in a deploy-key title etc.
     blocks: [{ type: "section", text: { type: "mrkdwn", text: `${head}\n${body}`, verbatim: true } }],
   };

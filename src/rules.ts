@@ -76,7 +76,10 @@ const opensShellSocket = (text: string): boolean => {
 // embeddings, overrides and isolates reorder what is displayed ("Trojan Source"),
 // and Unicode tag characters carry invisible ASCII, a way to slip instructions
 // to the AI review. Ordinary right-to-left text does not need either.
-const HIDDEN_UNICODE = /[\u202A-\u202E\u2066-\u2069]|[\u{E0000}-\u{E007F}]/u;
+// Variation selectors and zero-width characters are normal one at a time (emoji,
+// CJK variants, Indic and Persian joiners) but never in a row: a run of them is
+// data hidden in what looks like an empty string, decoded and executed at run time.
+const HIDDEN_UNICODE = /[\u202A-\u202E\u2066-\u2069]|[\u{E0000}-\u{E007F}]|[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]{2}|[\u200B-\u200D\u2060\uFEFF]{4}/u;
 export const hasHiddenUnicode = (text: string): boolean => HIDDEN_UNICODE.test(text);
 
 // ---- Lockfiles ------------------------------------------------------------
@@ -87,16 +90,54 @@ export const hasHiddenUnicode = (text: string): boolean => HIDDEN_UNICODE.test(t
 const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum|Cargo\.lock|poetry\.lock|requirements[\w-]*\.txt)$/;
 const JS_LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock)$/;
 const PUBLIC_REGISTRIES = new Set(["registry.npmjs.org", "registry.yarnpkg.com"]);
-const SOURCE_URL = /(?:git\+)?(?:https?|ssh|git|file):\/\/?([^\/\s"'#?]*)/;
+const SOURCE_URL = /(?:git\+)?(?:https?|ssh|git|file):\/\/?([^\/\s"'#?]*)/g;
+const FIRST_SOURCE_URL = new RegExp(SOURCE_URL.source);
+// The value of a "where to download" key, however the lockfile spells it:
+// npm `"resolved": "…"`, yarn `resolved "…"`, pnpm `tarball: …`.
+const SOURCE_VALUE = /(?:"resolved"\s*:\s*"|\bresolved\s+"|\btarball:\s*"?)([^"\s,}]*)/g;
+const URL_SCHEME = /^(?:git\+)?(?:https?|ssh|git|file):\//;
+// Yarn 2+ `resolution: "name@protocol:…"`: these protocols stay on the registry or in the repo.
+const YARN_RESOLUTION = /^\s*resolution:\s*"([^"]*)"/;
+const YARN_LOCAL = /^(?:npm|workspace|patch|portal|link):/;
 
-/** First host an added lockfile line downloads from that isn't a public registry, or null. */
+const clipSource = (s: string) => s.slice(0, 80);
+
+/** Why a single added lockfile line downloads from somewhere else, or null. */
+function foreignSourceInLine(l: string): string | null {
+  const yarn = YARN_RESOLUTION.exec(l);
+  if (yarn) {
+    const spec = yarn[1]!.slice(yarn[1]!.indexOf("@", 1) + 1); // after the (possibly scoped) name
+    // "npm:1.0.0::__archiveUrl=…" keeps the npm: protocol but names its own tarball.
+    if (!YARN_LOCAL.test(spec) || spec.includes("__archiveUrl")) {
+      let shown = spec;
+      try { shown = decodeURIComponent(spec); } catch { /* show it as written */ }
+      const m = FIRST_SOURCE_URL.exec(shown);
+      const host = m ? (m[1] ?? "").split("@").pop()!.toLowerCase() : "";
+      if (!PUBLIC_REGISTRIES.has(host)) return clipSource(host || shown);
+    }
+  }
+  if (!/\b(resolved|tarball|resolution)\b/.test(l)) return null;
+  // EVERY address on the line counts, not just the first: a registry URL placed
+  // in front of the real one must not vouch for it.
+  for (const m of l.matchAll(SOURCE_URL)) {
+    const host = (m[1] ?? "").split("@").pop()!.toLowerCase();
+    if (!PUBLIC_REGISTRIES.has(host)) return clipSource(host || m[0]);
+  }
+  // Remote sources that are not written as a URL: "github:owner/repo",
+  // "git@host:owner/repo", ... A value without a scheme, or a relative "file:",
+  // is a path inside the repository (workspaces), whose code is in the diff.
+  for (const m of l.matchAll(SOURCE_VALUE)) {
+    const v = m[1] ?? "";
+    if (v.includes(":") && !URL_SCHEME.test(v) && !v.startsWith("file:")) return clipSource(v);
+  }
+  return null;
+}
+
+/** First source an added lockfile line downloads from that isn't a public registry, or null. */
 export function foreignLockfileSource(patch = ""): string | null {
   for (const l of addedLines(patch)) {
-    if (!/\b(resolved|tarball)\b/.test(l)) continue;
-    const m = SOURCE_URL.exec(l);
-    if (!m) continue;
-    const host = (m[1] ?? "").split("@").pop()!.toLowerCase();
-    if (!PUBLIC_REGISTRIES.has(host)) return (host || m[0]).slice(0, 80);
+    const foreign = foreignSourceInLine(l);
+    if (foreign) return foreign;
   }
   return null;
 }
