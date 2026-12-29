@@ -90,6 +90,7 @@ export const hasHiddenUnicode = (text: string): boolean => HIDDEN_UNICODE.test(t
 const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum|Cargo\.lock|poetry\.lock)$/;
 const JS_LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock)$/;
 const PUBLIC_REGISTRIES = new Set(["registry.npmjs.org", "registry.yarnpkg.com"]);
+const PUBLIC_REGISTRIES_PREFIX = [...PUBLIC_REGISTRIES].map((h) => `https://${h}/`);
 const SOURCE_URL = /(?:git\+)?(?:https?|ssh|git|file):\/\/?([^\/\s"'#?]*)/g;
 const FIRST_SOURCE_URL = new RegExp(SOURCE_URL.source);
 // The value of a "where to download" key, however the lockfile spells it:
@@ -138,6 +139,47 @@ export function foreignLockfileSource(patch = ""): string | null {
   for (const l of addedLines(patch)) {
     const foreign = foreignSourceInLine(l);
     if (foreign) return foreign;
+  }
+  return null;
+}
+
+// The public registry serves anyone's package. An entry for "left-pad" whose
+// tarball is some other package's installs that other package under a trusted
+// name, with a valid integrity hash and without touching package.json.
+const NPM_LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json)$/;
+const RESOLVED_LINE = /^"resolved": "([^"\s]*)",?$/;
+const NAME_LINE = /^"name": "([^"\s]*)",?$/;
+
+/**
+ * Why an added `resolved` line in an npm lockfile does not belong to the entry
+ * it sits in, or null. npm writes one key per line and the entry's name two or
+ * three lines above, which the diff shows as context; an entry whose name is
+ * not in the hunk is left to the other checks.
+ */
+export function lockfilePackageMismatch(patch = ""): string | null {
+  let entry: string | null = null; // package the current entry installs
+  for (const raw of patch.split("\n")) {
+    if (raw.startsWith("@@")) { entry = null; continue; }
+    if (raw.startsWith("-")) continue;
+    const added = raw.startsWith("+");
+    const l = raw.slice(1).trim();
+    if (l.startsWith('"') && l.endsWith('": {')) {
+      const path = l.slice(1, -4);
+      const at = path.lastIndexOf("node_modules/");
+      entry = at >= 0 ? path.slice(at + "node_modules/".length) : null;
+      continue;
+    }
+    const alias = entry === null ? null : NAME_LINE.exec(l); // "name": the real package behind an alias
+    if (alias) { entry = alias[1]!; continue; }
+    if (!added || !l.includes('"resolved"')) continue;
+    const m = RESOLVED_LINE.exec(l);
+    // Several keys on one line is valid JSON but never npm's output, and would hide the name from this check.
+    if (!m) return "a \"resolved\" entry that is not written the way npm writes it";
+    const url = m[1]!;
+    const host = PUBLIC_REGISTRIES_PREFIX.find((p) => url.startsWith(p));
+    if (!host || entry === null) continue; // another source (lockfile-foreign-source), or name not in view
+    const tarball = url.slice(host.length).replace(/%2f/gi, "/");
+    if (!tarball.startsWith(`${entry}/-/`)) return `${entry} downloads ${tarball}`.slice(0, 160);
   }
   return null;
 }
@@ -192,6 +234,8 @@ export function scanFiles(files: ChangedFile[]): Finding[] {
     if (JS_LOCKFILE.test(name)) {
       const host = foreignLockfileSource(f.patch);
       if (host) add("lockfile-foreign-source", "medium", name, `lockfile entry downloads from outside the public registry: ${host}`);
+      const mismatch = NPM_LOCKFILE.test(name) ? lockfilePackageMismatch(f.patch) : null;
+      if (mismatch) add("lockfile-package-mismatch", "medium", name, `lockfile entry does not download the package it names: ${mismatch}`);
     }
 
     const base = name.split("/").pop() ?? name;
@@ -304,6 +348,7 @@ export function isVersionOnlyChange(files: ChangedFile[]): boolean {
     if (LOCKFILE.test(f.filename)) {
       // Generated; its manifest is checked below. But it may not repoint a download.
       if (foreignLockfileSource(f.patch)) return false;
+      if (NPM_LOCKFILE.test(f.filename) && lockfilePackageMismatch(f.patch)) return false;
       continue;
     }
     const { removed, added } = changedSides(f.patch);

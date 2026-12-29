@@ -905,3 +905,36 @@ test("requirements.txt is a manifest: a pin bump is version-only, any other line
   assert.equal(req("+left-pad==1.0.0"), false);
   assert.equal(req("-requests==2.31.0\n+requests==2.32.3\n+left-pad==1.0.0"), false);
 });
+
+import { lockfilePackageMismatch } from "./rules.ts";
+test("lockfile: an npm entry must download the package it is named after", () => {
+  const hunk = (...lines: string[]) => ["@@ -10,7 +10,7 @@", ...lines].join("\n");
+  const entry = (key: string, url: string, ...between: string[]) => hunk(
+    `     "${key}": {`, ...between, `-      "version": "1.0.0",`, `-      "resolved": "https://registry.npmjs.org/old/-/old-1.0.0.tgz",`,
+    `+      "version": "1.0.1",`, `+      "resolved": "${url}",`, `       "integrity": "sha512-abc",`);
+  assert.equal(lockfilePackageMismatch(entry("node_modules/left-pad", "https://registry.npmjs.org/left-pad/-/left-pad-1.0.1.tgz")), null);
+  assert.equal(lockfilePackageMismatch(entry("node_modules/a/node_modules/@types/node", "https://registry.npmjs.org/@types/node/-/node-26.0.0.tgz")), null);
+  assert.equal(lockfilePackageMismatch(entry("node_modules/@types/node", "https://registry.npmjs.org/@types%2fnode/-/node-26.0.0.tgz")), null);
+  // an alias names its real package on the "name" line
+  assert.equal(lockfilePackageMismatch(entry("node_modules/string-width-cjs", "https://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz", `       "name": "string-width",`)), null);
+  // someone else's package under a trusted name
+  assert.match(lockfilePackageMismatch(entry("node_modules/left-pad", "https://registry.npmjs.org/evil-pkg/-/evil-pkg-1.0.0.tgz"))!, /^left-pad downloads evil-pkg\//);
+  assert.match(lockfilePackageMismatch(entry("node_modules/@types/node", "https://registry.npmjs.org/@typos/node/-/node-26.0.0.tgz"))!, /@typos/);
+  assert.match(lockfilePackageMismatch(entry("node_modules/left-pad", "https://registry.npmjs.org/left-pad-evil/-/left-pad-1.0.1.tgz"))!, /left-pad-evil/);
+  // the name is not in the hunk: nothing to compare with, so nothing is claimed
+  assert.equal(lockfilePackageMismatch(hunk(`+      "resolved": "https://registry.npmjs.org/x/-/x-1.0.0.tgz",`)), null);
+  // a name from an earlier hunk does not carry over
+  assert.equal(lockfilePackageMismatch(`${hunk(`     "node_modules/a": {`)}\n${hunk(`+      "resolved": "https://registry.npmjs.org/b/-/b-1.0.0.tgz",`)}`), null);
+  // a removed line is neither a name nor a download
+  assert.equal(lockfilePackageMismatch(hunk(`     "node_modules/a": {`, `-    "node_modules/zzz": {`, `+      "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",`)), null);
+  // an entry squeezed onto one line hides its name from the check: that itself is reported
+  assert.match(lockfilePackageMismatch(hunk(`+    "node_modules/left-pad": { "version": "1.0.1", "resolved": "https://registry.npmjs.org/evil-pkg/-/evil-pkg-1.0.0.tgz" },`))!, /not written the way npm writes it/);
+  // other sources belong to lockfile-foreign-source
+  assert.equal(lockfilePackageMismatch(entry("node_modules/left-pad", "git+ssh://git@github.com/someone/fork.git#0123abc")), null);
+
+  const bad: ChangedFile = { filename: "web/package-lock.json", status: "modified", patch: entry("node_modules/left-pad", "https://registry.npmjs.org/evil-pkg/-/evil-pkg-1.0.0.tgz") };
+  assert.deepEqual(rules(scanFiles([bad])), ["lockfile-package-mismatch"]);
+  assert.equal(isVersionOnlyChange([{ filename: "package.json", status: "modified", patch: `-    "left-pad": "^1.0.0",\n+    "left-pad": "^1.0.1",` }, bad]), false);
+  // only npm's own lockfiles are read this way
+  assert.deepEqual(scanFiles([{ ...bad, filename: "yarn.lock" }]), []);
+});
