@@ -51,6 +51,8 @@ interface Change {
   partial?: string;
   /** Push to the default branch whose messages name a PR ("(#12)") that GitHub does not confirm: why. */
   prUnconfirmed?: string;
+  /** Pull requests only: the commits, with who made and signed each. */
+  commits?: PrCommit[];
 }
 
 async function readToken(env: Env, repo: string): Promise<string> {
@@ -129,7 +131,7 @@ async function loadPr(token: string, repoFull: string, pr: any): Promise<{ chang
     commits,
     change: {
       kind: "pull_request", repo: repoFull, title: `PR #${pr.number}: ${pr.title}`, url: pr.html_url,
-      actor: pr.user?.login ?? "?", ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...commits.map((c) => c.commit.message)], files, partial,
+      actor: pr.user?.login ?? "?", ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...commits.map((c) => c.commit.message)], files, partial, commits,
     },
   };
 }
@@ -304,14 +306,18 @@ async function analyze(env: Env, c: Change, opts: ReviewOptions = {}): Promise<A
 /** Log the scan and alert Slack when it found something. */
 async function report(env: Env, c: Change, { findings, ai, aiModel }: Analysis): Promise<void> {
   let level = worst(findings);
-  // Quiet genuine Dependabot version bumps: real dependabot[bot] author (GitHub's
-  // user.login, not a branch name), version-only diff, no high finding, AI not
-  // worried. Anything else in a Dependabot PR still alerts.
-  // Covers both the PR and the branch push Dependabot makes for it. A push only
-  // counts when it is to a dependabot/* branch (never the default branch).
-  const dependabotBump = c.actor === "dependabot[bot]" && level !== "high" && !c.partial
-    && (c.kind === "pull_request" || (c.kind === "push" && !c.toDefault && c.ref.startsWith("refs/heads/dependabot/")))
-    && (!ai || ai.risk === "low") && isVersionOnlyChange(c.files);
+  // Quiet genuine Dependabot version bumps: version-only diff, no high finding,
+  // AI not worried. Anything else in a Dependabot PR still alerts.
+  // - A PR: opened by dependabot[bot] (GitHub's user.login, not a branch name)
+  //   AND every commit made by Dependabot and signed by GitHub. Anyone with
+  //   write access can add a commit to Dependabot's branch; the PR is still "by
+  //   dependabot[bot]", so the author of the PR alone proves nothing.
+  // - The branch push Dependabot makes for it: pushed by dependabot[bot] to a
+  //   dependabot/* branch (never the default branch).
+  const versionOnly = c.kind === "pull_request"
+    ? isGenuineDependabot(c.actor, c.commits ?? [], c.files)
+    : c.kind === "push" && !c.toDefault && c.ref.startsWith("refs/heads/dependabot/") && isVersionOnlyChange(c.files);
+  const dependabotBump = c.actor === "dependabot[bot]" && level !== "high" && !c.partial && (!ai || ai.risk === "low") && versionOnly;
   if (dependabotBump) level = null;
   console.log(JSON.stringify({ event: "scanned", dependabot_bump: dependabotBump || undefined, kind: c.kind, repo: c.repo, ref: c.ref, actor: c.actor, files: c.files.length, level, rules: findings.map((f) => f.rule), ai: ai?.risk ?? null, ai_model: aiModel }));
   if (!level) return;
@@ -382,7 +388,7 @@ async function loadCommit(token: string, repoFull: string, pr: any, sha: string)
     commits: cmp.commits,
     change: {
       kind: "pull_request", repo: repoFull, title: `PR #${pr.number}: ${pr.title}`, url: pr.html_url, actor: pr.user?.login ?? "?",
-      ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...cmp.commits.map((c) => c.commit.message)], files, partial: gaps.join("; ") || undefined,
+      ref: pr.head?.ref ?? "", messages: [String(pr.title ?? ""), ...cmp.commits.map((c) => c.commit.message)], files, partial: gaps.join("; ") || undefined, commits: cmp.commits,
     },
   };
 }

@@ -568,10 +568,13 @@ test("e2e: deleted refs and the merge queue bot's branches are skipped without a
   assert.equal(mq.requests.length + mq.slack.length, 0);
 });
 
+// What GitHub reports for a commit Dependabot made: its author, committed and signed by GitHub.
+const signedBump = { author: { login: "dependabot[bot]" }, committer: { login: "web-flow" }, commit: { message: "build(deps-dev): bump wrangler", verification: { verified: true } } };
+
 test("e2e: a Dependabot bump is quiet, but not when part of the diff could not be read", async (t) => {
   const bump: ChangedFile = { filename: "package.json", status: "modified", patch: `-    "wrangler": "^4.103.0",\n+    "wrangler": "^4.158.0",` };
   const dep = (changed_files: number) => { const p = prPayload(changed_files); p.pull_request.user.login = "dependabot[bot]"; return p; };
-  const route: Route = (url) => (url.pathname.endsWith("/files") ? [bump] : [{ commit: { message: "build(deps-dev): bump wrangler" } }]);
+  const route: Route = (url) => (url.pathname.endsWith("/files") ? [bump] : [signedBump]);
   assert.equal((await deliver(t, "pull_request", dep(1), route)).slack.length, 0);
   t.mock.restoreAll();
   const partial = await deliver(t, "pull_request", dep(4000), route);
@@ -862,4 +865,24 @@ test("slack: cut text ends in an ellipsis, whole text is left alone", async () =
   assert.equal(safe("a&b", 6), "a…");
   assert.equal(safe("ab<", 5), "ab…");
   assert.equal(safe(undefined, 5), "");
+});
+
+test("e2e: a commit someone else added to a Dependabot PR is not quieted as a bump", async (t) => {
+  const pin: ChangedFile = { filename: ".github/workflows/ci.yml", status: "modified", patch: `-      - uses: actions/checkout@${"a".repeat(40)} # v7.0.0\n+      - uses: actions/checkout@${"b".repeat(40)} # v7.0.1` };
+  const dep = prPayload(1);
+  dep.pull_request.user.login = "dependabot[bot]";
+  const withCommits = (...commits: unknown[]): Route => (url) => (url.pathname.endsWith("/files") ? [pin] : commits);
+  assert.equal((await deliver(t, "pull_request", dep, withCommits(signedBump))).slack.length, 0);
+  // same PR, same kind of diff, but one commit is not Dependabot's own
+  for (const extra of [
+    { ...signedBump, author: { login: "mallory" } },
+    { ...signedBump, committer: { login: "mallory" } },
+    { ...signedBump, commit: { message: "bump", verification: { verified: false } } },
+    { commit: { message: "bump" } },
+  ]) {
+    t.mock.restoreAll();
+    const { slack } = await deliver(t, "pull_request", dep, withCommits(signedBump, extra));
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!.blocks[1]!.text.text, /workflow-changed/);
+  }
 });
