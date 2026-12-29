@@ -973,3 +973,62 @@ test("e2e: a file whose diff GitHub left out is reported, not passed as clean", 
   const perf = await deliver(t, "push", { ...pushPayload(), repository: perfRepo }, () => ({ files: [{ filename: "data/latest/latest_bf16_32x32.json", status: "modified", changes: 9000 }] }));
   assert.equal(perf.slack.length, 0);
 });
+
+// ---- Found by a second review of the lockfile and hidden-text rules ----
+test("lockfile: escaped characters and a backslash in the host do not get an address past the check", () => {
+  assert.ok(foreignLockfileSource(patch(String.raw`      "resolved": "https://evil.example/a.tgz",`)));
+  assert.ok(foreignLockfileSource(patch(String.raw`      "resolved": "https://evil.example/a.tgz",`)));
+  assert.ok(foreignLockfileSource(patch(String.raw`    resolution: {tarball: "https\x3a//evil.example/a.tgz"}`)));
+  assert.ok(foreignLockfileSource(patch(String.raw`      "resolved": "https://evil.example\\@registry.npmjs.org/a/-/a-1.0.0.tgz",`)));
+  // an escaped quote in ordinary text is nothing
+  assert.equal(foreignLockfileSource(patch(String.raw`      "deprecated": "use \"new-pkg\" instead",`)), null);
+});
+
+test("lockfile: more spellings of a remote source in yarn and pnpm lockfiles", () => {
+  const berry = (r: string) => foreignLockfileSource(patch(`  resolution: ${r}`));
+  assert.equal(berry(`"left-pad@patch:left-pad@https%3A//evil.example/x.tgz#./p.patch::version=1.0.0&hash=abc"`), "evil.example");
+  assert.ok(berry(`"left-pad@patch:left-pad@github%3Aevil/left-pad#./p.patch::hash=abc"`));
+  assert.ok(berry("left-pad@github:evil/left-pad#commit=abc"));
+  assert.ok(berry("'left-pad@https://evil.example/x.tgz'"));
+  assert.equal(foreignLockfileSource(patch("    resolution: {commit: abc, repo: git@github.com:evil/x.git, type: git}")), "git@github.com:evil/x.git");
+  // in-repo and registry forms stay quiet
+  assert.equal(berry(`"foo@file:./vendor/foo#./vendor/foo::hash=abc&locator=app%40workspace%3A."`), null);
+  assert.equal(berry(`"typescript@patch:typescript@npm%3A5.9.0#optional!builtin<compat/typescript>::version=5.9.0&hash=abc"`), null);
+  assert.equal(berry(`"@scope/a@patch:@scope/a@npm%3A1.0.0#./patches/a.patch::version=1.0.0&hash=abc&locator=app%40workspace%3A."`), null);
+  assert.equal(foreignLockfileSource(patch("    resolution: {integrity: sha512-abc}")), null);
+  // a link in a deprecation note is not a download
+  assert.equal(foreignLockfileSource(patch(`      "deprecated": "Security issue resolved in 2.x, see https://github.com/foo/bar/issues/9",`)), null);
+  assert.equal(foreignLockfileSource(patch(`    deprecated: tarball moved, see https://example.com/notes`)), null);
+  assert.equal(foreignLockfileSource(patch(`      "deprecated": "x", "resolved": "https://evil.example/a.tgz",`)), "evil.example");
+});
+
+test("lockfile: the name check holds against odd paths, spacing and nesting, and knows older lockfiles", () => {
+  const hunk = (...lines: string[]) => ["@@ -10,7 +10,7 @@", ...lines].join("\n");
+  const header = `     "node_modules/left-pad": {`;
+  const resolved = (url: string) => `+      "resolved": "${url}",`;
+  const reg = "https://registry.npmjs.org/";
+  for (const url of [`${reg}left-pad/-/../../evil/-/evil-1.0.0.tgz`, `${reg}left-pad/-/%2e%2e/%2e%2e/evil/-/evil-1.0.0.tgz`, `${reg}left-pad/-/x/evil-1.0.0.tgz`, `${reg}left-pad/-/left-pad-1.0.0.tgz?x=/../evil`]) {
+    assert.ok(lockfilePackageMismatch(hunk(header, resolved(url))), url);
+  }
+  // an object opened in front of it does not hide the entry's name
+  assert.ok(lockfilePackageMismatch(hunk(header, `+      "engines": {`, `+        "node": ">=18"`, `+      },`, resolved(`${reg}evil/-/evil-1.0.0.tgz`))));
+  assert.ok(lockfilePackageMismatch(hunk(`     "node_modules/left-pad" : {`, resolved(`${reg}evil/-/evil-1.0.0.tgz`))));
+  assert.equal(lockfilePackageMismatch(hunk(`     "node_modules/left-pad" : {`, resolved(`${reg}left-pad/-/left-pad-1.0.1.tgz`))), null);
+  // npm 5/6: bare names, bundled packages without a download, aliases in the version
+  assert.equal(lockfilePackageMismatch(hunk(`     "left-pad": {`, `+      "version": "1.0.1",`, resolved(`${reg}left-pad/-/left-pad-1.0.1.tgz`), `       "requires": {`, `         "resolved": "^1.0.0"`, `       }`)), null);
+  assert.ok(lockfilePackageMismatch(hunk(`     "left-pad": {`, `+      "version": "1.0.1",`, resolved(`${reg}evil/-/evil-1.0.1.tgz`))));
+  assert.equal(lockfilePackageMismatch(hunk(`     "string-width-cjs": {`, `+      "version": "npm:string-width@4.2.3",`, resolved(`${reg}string-width/-/string-width-4.2.3.tgz`))), null);
+  assert.equal(lockfilePackageMismatch(hunk(`     "ts5": {`, `+      "version": "npm:@types/node@26.0.0",`, resolved(`${reg}@types/node/-/node-26.0.0.tgz`))), null);
+  assert.equal(lockfilePackageMismatch(hunk(`     "left-pad": {`, `+      "resolved": false,`)), null);
+  assert.equal(lockfilePackageMismatch(hunk(`     "node_modules/core": {`, `+      "resolved": "packages/my core",`, `+      "link": true`)), null);
+});
+
+test("hidden-unicode: a run that mixes kinds of invisible characters is still a run", () => {
+  const hidden = (s: string) => rules(scanFiles([{ filename: "src/a.js", status: "modified", patch: patch(`const s = '${s}';`) }])).includes("hidden-unicode");
+  assert.ok(hidden("︀​︁‌︂​"));
+  assert.ok(hidden("​‌‍️​‌‍️"));
+  assert.ok(hidden("‎‏‎‏‎"));
+  assert.ok(hidden("⁢⁣⁤⁢"));
+  // at most two in a row in real text: selector + joiner, mark + joiner
+  assert.ok(!hidden("\u{1F441}️‍\u{1F5E8}️ 1️⃣ \u{1F468}‍\u{1F469}‍\u{1F467} می‌خواهم‏ a‎‏b ශ්‍ර"));
+});
