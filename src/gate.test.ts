@@ -3,9 +3,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   approvalFor, conclude, decide, gateConfigured, gateJob, isGenuineDependabot, mergeGroupPr,
-  sensitiveFiles, summary, unreadableFiles, type GateEnv, type PrCommit,
+  filesForPerson, sensitiveFiles, summary, unreadableFiles, type GateEnv, type PrCommit,
 } from "./gate.ts";
-import worker, { MAX_ATTEMPTS, runGateJob, type Env } from "./worker.ts";
+import worker, { buildDiff, MAX_ATTEMPTS, runGateJob, type Env } from "./worker.ts";
 import type { ChangedFile } from "./rules.ts";
 
 const SHA = "a".repeat(40), OLD = "b".repeat(40), GROUP = "c".repeat(40);
@@ -25,23 +25,63 @@ test("gate: blocks on any finding, no AI verdict, or only the Workers AI fallbac
   assert.equal(decide({ ...base, aiModel: "workers-ai" }).blocked, true); // too weak to clear a merge
 });
 
-test("gate: files that change CI, reviewers or installs always need a person", () => {
-  for (const f of [".github/workflows/ci.yml", ".github/actions/x/action.yml", ".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS",
+test("gate: a CODEOWNERS change always needs a person, even from Dependabot", () => {
+  for (const f of [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"]) {
+    assert.equal(decide({ ...base, files: [src(f)] }).blocked, true, f);
+    assert.equal(decide({ ...base, files: [src(f)], genuineDependabot: true }).blocked, true, f);
+  }
+});
+
+test("gate: files that change CI, installs or agents pass only when Claude rates the change low", () => {
+  const medium = { risk: "medium" as const, reason: "hands a secret to a new step" };
+  for (const f of [".github/workflows/ci.yml", ".github/actions/x/action.yml",
     ".github/dependabot.yml", ".npmrc", "web/.npmrc", ".husky/pre-commit", ".claude/settings.json", ".mcp.json", ".vscode/tasks.json",
     "action.yml", ".gitmodules", ".githooks/pre-push", ".pre-commit-config.yaml", "lefthook.yml", "bunfig.toml", ".devcontainer/devcontainer.json",
     ".devcontainer.json", "CLAUDE.md", "web/AGENTS.md", ".cursorrules", ".github/copilot-instructions.md",
     ".github/instructions/ts.instructions.md", "CLAUDE.local.md", ".clinerules", ".clinerules/01-style.md", ".codex/config.toml", ".gemini/settings.json",
     ".windsurf/rules/x.md", ".roo/mcp.json", ".vscode/mcp.json"]) {
-    assert.equal(decide({ ...base, files: [src(f)] }).blocked, true, f);
+    assert.equal(sensitiveFiles([src(f)]).length, 1, f);
+    assert.equal(decide({ ...base, files: [src(f)] }).blocked, false, f);
+    assert.equal(decide({ ...base, files: [src(f)], ai: medium }).blocked, true, f);
+    assert.equal(decide({ ...base, files: [src(f)], ai: null, aiModel: null }).blocked, true, f);
+    assert.equal(decide({ ...base, files: [src(f)], aiModel: "workers-ai" }).blocked, true, f); // too weak to clear it
   }
   for (const f of ["src/workflows.ts", "docs/codeowners.md", ".vscode/settings.json", ".github/ISSUE_TEMPLATE/bug.md",
     "src/action.yml", "docs/claude.md", "docs/gitmodules.md", "README.md"]) {
-    assert.equal(decide({ ...base, files: [src(f)] }).blocked, false, f);
+    assert.equal(sensitiveFiles([src(f)]).length, 0, f);
+  }
+});
+
+test("gate: only the plain 'workflow changed' finding is waived, never a specific one", () => {
+  const wf = src(".github/workflows/ci.yml");
+  const changed = { rule: "workflow-changed", severity: "medium" as const, file: wf.filename, detail: "workflow modified" };
+  assert.equal(decide({ ...base, files: [wf], findings: [changed] }).blocked, false);
+  for (const rule of ["pull-request-target", "harden-runner-removed", "secret-sent-over-network", "secret-exfil-in-workflow", "pipe-to-shell", "unscannable-file"]) {
+    assert.equal(decide({ ...base, files: [wf], findings: [changed, { ...changed, rule }] }).blocked, true, rule);
   }
 });
 
 test("gate: renaming a sensitive file away counts too", () => {
   assert.equal(sensitiveFiles([{ filename: "old/ci.txt", previous_filename: ".github/workflows/ci.yml", status: "renamed" }]).length, 1);
+  assert.equal(filesForPerson([{ filename: "old/owners.txt", previous_filename: ".github/CODEOWNERS", status: "renamed" }]).length, 1);
+});
+
+test("gate: Claude can't clear a file moved into a sensitive place, its content is not in the diff", () => {
+  const mv = (previous_filename: string, filename: string, over: Partial<ChangedFile> = {}): ChangedFile => ({ filename, previous_filename, status: "renamed", changes: 0, identical: true, ...over });
+  for (const f of [
+    mv("docs/notes.txt", ".claude/settings.json"), mv("docs/notes.txt", ".husky/pre-commit"), mv("a.txt", "CLAUDE.md"),
+    mv(".claude/notes.md", ".claude/settings.json"), // from one sensitive name to another that runs
+    mv("docs/notes.txt", ".npmrc", { changes: 1, patch: "@@ -1 +1 @@\n-a\n+b", identical: undefined }), // a small edit hides the rest too
+    mv("docs/notes.txt", ".npmrc", { status: "copied" }),
+  ]) {
+    const d = decide({ ...base, files: [f] });
+    assert.equal(d.blocked, true, f.filename);
+    assert.equal(d.reasons.length, 1, f.filename);
+    assert.equal(decide({ ...base, files: [f], genuineDependabot: true }).blocked, true, f.filename);
+  }
+  assert.equal(decide({ ...base, files: [mv("src/a.ts", "src/b.ts")] }).blocked, false);
+  assert.equal(decide({ ...base, files: [mv(".github/workflows/a.yml", ".github/workflows/b.yml")] }).blocked, false);
+  assert.match(buildDiff([mv("src/a.ts", "src/b.ts")]), /src\/b\.ts \(renamed from src\/a\.ts\)/);
 });
 
 test("gate: content nobody could read is never clean; images and plain renames are fine", () => {
@@ -72,7 +112,9 @@ test("gate: a genuine Dependabot bump may touch workflow pins", () => {
   assert.equal(isGenuineDependabot("dependabot[bot]", [dbCommit()], [bump]), true);
   const findings = [{ rule: "workflow-changed", severity: "medium" as const, file: bump.filename, detail: "workflow modified" }];
   assert.equal(decide({ ...base, files: [bump], findings, genuineDependabot: true }).blocked, false);
-  assert.equal(decide({ ...base, files: [bump], findings, genuineDependabot: false }).blocked, true);
+  // Anyone else's needs Claude: cleared at low, blocked when it had nothing to say.
+  assert.equal(decide({ ...base, files: [bump], findings, genuineDependabot: false }).blocked, false);
+  assert.equal(decide({ ...base, files: [bump], findings, ai: null, aiModel: null, genuineDependabot: false }).blocked, true);
 });
 
 test("gate: a commit pushed onto Dependabot's branch, or unsigned, is not genuine", () => {
@@ -245,6 +287,12 @@ test("job: a flagged PR fails in enforce mode, is neutral in report mode, and al
   assert.equal((await play({ claude }, { mode: "report" })).last(SHA)?.conclusion, "neutral");
 });
 
+test("job: a workflow edit passes at low and fails at medium", async () => {
+  const files = [src(".github/workflows/ci.yml", "+    timeout-minutes: 20")];
+  assert.equal((await play({ files })).last(SHA)?.conclusion, "success");
+  assert.equal((await play({ files, claude: { risk: "medium", reason: "widens permissions" } })).last(SHA)?.conclusion, "failure");
+});
+
 test("job: a refusal by Claude blocks", async () => {
   assert.equal((await play({ claude: "refusal" })).last(SHA)?.conclusion, "failure");
 });
@@ -331,8 +379,8 @@ test("job: a second PR with the same commit into another branch can't turn the c
 });
 
 test("job: judges the diff against the default branch, not the PR's own file list", async () => {
-  // The fake PR file list is empty; the compare against main has the workflow change.
-  const r = await play({ files: [src(".github/workflows/ci.yml")] });
+  // The fake PR file list is empty; the compare against main has the CODEOWNERS change.
+  const r = await play({ files: [src(".github/CODEOWNERS")] });
   assert.equal(r.last(SHA)?.conclusion, "failure");
 });
 

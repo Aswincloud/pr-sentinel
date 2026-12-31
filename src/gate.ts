@@ -84,11 +84,19 @@ export function mergeGroupPr(ref: string): number | null {
 
 // ---- Decision ---------------------------------------------------------------
 
-// Files that change what CI, installs or coding agents execute, or who must
-// review. An AI can be talked round, so these always need a person.
+// CODEOWNERS decides who may approve, so changing it always needs a person.
+const NEEDS_PERSON: [RegExp, string][] = [
+  [/^(\.github\/|docs\/)?CODEOWNERS$/, "CODEOWNERS"],
+];
+
+// Files that change what CI, installs or coding agents execute. Touching one is
+// not suspicious by itself, so Claude decides: they pass only when it rates the
+// change low (owner's decision, 2026-12-31: 14 of the 18 PRs the gate would have
+// held in its first week were harmless edits like these). GATE_REVIEW tells it
+// what an attack looks like in them, and a rule that spots something specific
+// (a new pull_request_target, a secret next to curl, ...) blocks regardless.
 const SENSITIVE: [RegExp, string][] = [
   [/^(\.github\/(workflows|actions)\/|action\.ya?ml$)/, "CI workflow or action"],
-  [/^(\.github\/|docs\/)?CODEOWNERS$/, "CODEOWNERS"],
   [/^\.github\/dependabot\.ya?ml$/, "Dependabot config"],
   [/(^|\/)(\.npmrc|\.yarnrc(\.yml)?|\.pnpmfile\.cjs|pip\.conf|bunfig\.toml)$/, "package manager config"],
   [/(^|\/)\.gitmodules$/, "git submodule source"],
@@ -99,16 +107,29 @@ const SENSITIVE: [RegExp, string][] = [
   [/(^|\/)(CLAUDE(\.local)?\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.clinerules)$|(^|\/)\.clinerules\/|^\.github\/(copilot-instructions\.md$|instructions\/)/, "instructions for coding agents"],
 ];
 
-export function sensitiveFiles(files: ChangedFile[]): { file: string; why: string }[] {
+function matching(files: ChangedFile[], list: [RegExp, string][]): { file: string; why: string }[] {
   const out: { file: string; why: string }[] = [];
   for (const f of files) {
     // A rename away from a sensitive path matters as much as one into it.
     const names = [f.filename, f.previous_filename].filter((n): n is string => Boolean(n));
-    const hit = SENSITIVE.find(([re]) => names.some((n) => re.test(n)));
+    const hit = list.find(([re]) => names.some((n) => re.test(n)));
     if (hit) out.push({ file: f.filename, why: hit[1] });
   }
   return out;
 }
+
+export const sensitiveFiles = (files: ChangedFile[]) => matching(files, SENSITIVE);
+export const filesForPerson = (files: ChangedFile[]) => matching(files, NEEDS_PERSON);
+
+const isWorkflow = (n = "") => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(n);
+/**
+ * Existing files renamed or copied to a sensitive name. The move can switch their
+ * content on, but the diff shows at most the lines edited on the way, so Claude
+ * can't clear it. One workflow renamed to another was already running: that's fine.
+ */
+export const movedIntoSensitive = (files: ChangedFile[]) => files
+  .filter((f) => (f.status === "renamed" || f.status === "copied") && !(isWorkflow(f.filename) && isWorkflow(f.previous_filename)))
+  .flatMap((f) => matching([{ ...f, previous_filename: undefined }], SENSITIVE));
 
 // Binary formats that don't run by themselves. (Code that runs one anyway, say a
 // program named x.png, is itself text in the diff, or a sensitive file.)
@@ -156,22 +177,29 @@ export function decide(input: {
 }): Decision {
   const { repo, files, findings, ai, aiModel, genuineDependabot } = input;
   const reasons: string[] = [];
-  // A genuine bump is allowed to touch workflow pins; nothing else is waived.
-  const waived = (rule: string) => genuineDependabot && rule === "workflow-changed";
+  // The Workers AI fallback is fine for an alert but too weak to clear a merge.
+  const claude = Boolean(ai) && Boolean(aiModel?.startsWith("claude"));
+  // "A workflow changed" is a fact, not a suspicion: enough for a Slack alert,
+  // but it only blocks when Claude did not clear the change (or, for a genuine
+  // version bump, never). No other finding is waived.
+  const cleared = genuineDependabot || (claude && ai?.risk === "low");
+  const waived = (rule: string) => cleared && rule === "workflow-changed";
   for (const f of findings) if (!waived(f.rule)) reasons.push(`${f.rule} (${f.severity}): ${f.detail} [${f.file}]`);
-  if (!genuineDependabot) {
+  for (const s of filesForPerson(files)) reasons.push(`sensitive file, needs a person: ${s.why} [${s.file}]`);
+  const moved = movedIntoSensitive(files);
+  for (const m of moved) {
+    if (!findings.some((f) => f.rule === "unscannable-file" && f.file === m.file)) reasons.push(`existing file moved into a sensitive place, its content is not in the diff: ${m.why} [${m.file}]`);
+  }
+  if (!cleared) {
     for (const s of sensitiveFiles(files)) {
-      if (!findings.some((f) => f.file === s.file)) reasons.push(`sensitive file, needs a person: ${s.why} [${s.file}]`);
+      if (!moved.some((m) => m.file === s.file) && !findings.some((f) => f.file === s.file)) reasons.push(`sensitive file, not cleared by Claude: ${s.why} [${s.file}]`);
     }
   }
   for (const u of unreadableFiles(files, repo)) {
     // Already said by the scan as a finding: one reason per file is enough.
     if (!findings.some((f) => f.rule === "unscannable-file" && f.file === u.file)) reasons.push(`could not be reviewed: ${u.why} [${u.file}]`);
   }
-  if (files.length > 0) {
-    // The Workers AI fallback is fine for an alert but too weak to clear a merge.
-    if (!ai || !aiModel?.startsWith("claude")) reasons.push("Claude could not review this change");
-  }
+  if (files.length > 0 && !claude) reasons.push("Claude could not review this change");
   return { blocked: reasons.length > 0, reasons };
 }
 

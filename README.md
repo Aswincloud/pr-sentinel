@@ -92,13 +92,19 @@ A PR is **blocked** when any of these is true:
 - a rule above, or Claude, flagged it at medium or higher (a refusal counts);
 - Claude could not review it: down, over budget, too large, or a binary file. The
   Workers AI fallback can alert but never clear a merge;
-- it touches files that decide what runs or who reviews: workflows and actions,
-  CODEOWNERS, Dependabot config, `.npmrc` and similar, `.gitmodules`, git hooks
-  (`.husky/`, `.githooks/`, pre-commit, lefthook), dev containers, agent config
-  (`.claude/`, `.cursor/`, `.codex/`, `.gemini/`, MCP config, ...) and agent instruction files
-  (`CLAUDE.md`, `AGENTS.md`, Copilot instructions, ...).
-  Real Dependabot version bumps (every commit made and signed by GitHub, only
-  versions changed) are exempt from this one.
+- an existing file was renamed or copied into one of the sensitive places below:
+  its content is not in the diff, so Claude could not read it;
+- it touches `CODEOWNERS`, which decides who may approve.
+
+Changing files that decide what runs is **not** a reason by itself: workflows and
+actions, Dependabot config, `.npmrc` and similar, `.gitmodules`, git hooks
+(`.husky/`, `.githooks/`, pre-commit, lefthook), dev containers, agent config
+(`.claude/`, `.cursor/`, `.codex/`, `.gemini/`, MCP config, ...) and agent
+instruction files (`CLAUDE.md`, `AGENTS.md`, Copilot instructions, ...). Claude is
+told what an attack looks like in them, and they pass only when it rates the change
+low. Slack still gets the `workflow-changed` alert, and rules that find something
+specific (`pull-request-target`, `secret-sent-over-network`, ...) block whatever
+Claude says.
 
 The check is only posted for PRs into the default branch, and always judges the
 commit's diff against that branch. A check belongs to a commit, so a PR into some

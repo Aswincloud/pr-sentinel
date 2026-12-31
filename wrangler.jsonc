@@ -20,7 +20,7 @@
     // blocks a PR; "enforce" does. Remove the App IDs to switch the gate off.
     "GATE_APP_ID": "6377807",
     "GATE_INSTALLATION_ID": "196950358",
-    "GATE_MODE": "report",
+    "GATE_MODE": "enforce",
     "GATE_APPROVERS": "Aswin-coder"
   },
   "queues": {
