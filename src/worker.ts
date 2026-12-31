@@ -207,7 +207,7 @@ function directPushFindings(c: Change): Finding[] {
 }
 
 export function buildDiff(files: ChangedFile[]): string {
-  return files.map((f) => `--- ${f.filename} (${f.status})\n${f.patch ?? "[no textual diff]"}`).join("\n");
+  return files.map((f) => `--- ${f.filename} (${f.status}${f.previous_filename ? ` from ${f.previous_filename}` : ""})\n${f.patch ?? "[no textual diff]"}`).join("\n");
 }
 
 // Slack rejects a section whose text is over 3000 characters, which would drop

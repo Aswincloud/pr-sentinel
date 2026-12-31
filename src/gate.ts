@@ -121,6 +121,16 @@ function matching(files: ChangedFile[], list: [RegExp, string][]): { file: strin
 export const sensitiveFiles = (files: ChangedFile[]) => matching(files, SENSITIVE);
 export const filesForPerson = (files: ChangedFile[]) => matching(files, NEEDS_PERSON);
 
+const isWorkflow = (n = "") => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(n);
+/**
+ * Existing files renamed or copied to a sensitive name. The move can switch their
+ * content on, but the diff shows at most the lines edited on the way, so Claude
+ * can't clear it. One workflow renamed to another was already running: that's fine.
+ */
+export const movedIntoSensitive = (files: ChangedFile[]) => files
+  .filter((f) => (f.status === "renamed" || f.status === "copied") && !(isWorkflow(f.filename) && isWorkflow(f.previous_filename)))
+  .flatMap((f) => matching([{ ...f, previous_filename: undefined }], SENSITIVE));
+
 // Binary formats that don't run by themselves. (Code that runs one anyway, say a
 // program named x.png, is itself text in the diff, or a sensitive file.)
 const PASSIVE_BINARY = /\.(png|jpe?g|gif|webp|avif|ico|bmp|pdf|woff2?|ttf|otf|eot|mp[34]|webm|ogg|wav|stl|3mf)$/i;
@@ -176,9 +186,13 @@ export function decide(input: {
   const waived = (rule: string) => cleared && rule === "workflow-changed";
   for (const f of findings) if (!waived(f.rule)) reasons.push(`${f.rule} (${f.severity}): ${f.detail} [${f.file}]`);
   for (const s of filesForPerson(files)) reasons.push(`sensitive file, needs a person: ${s.why} [${s.file}]`);
+  const moved = movedIntoSensitive(files);
+  for (const m of moved) {
+    if (!findings.some((f) => f.rule === "unscannable-file" && f.file === m.file)) reasons.push(`existing file moved into a sensitive place, its content is not in the diff: ${m.why} [${m.file}]`);
+  }
   if (!cleared) {
     for (const s of sensitiveFiles(files)) {
-      if (!findings.some((f) => f.file === s.file)) reasons.push(`sensitive file, not cleared by Claude: ${s.why} [${s.file}]`);
+      if (!moved.some((m) => m.file === s.file) && !findings.some((f) => f.file === s.file)) reasons.push(`sensitive file, not cleared by Claude: ${s.why} [${s.file}]`);
     }
   }
   for (const u of unreadableFiles(files, repo)) {

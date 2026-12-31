@@ -5,7 +5,7 @@ import {
   approvalFor, conclude, decide, gateConfigured, gateJob, isGenuineDependabot, mergeGroupPr,
   filesForPerson, sensitiveFiles, summary, unreadableFiles, type GateEnv, type PrCommit,
 } from "./gate.ts";
-import worker, { MAX_ATTEMPTS, runGateJob, type Env } from "./worker.ts";
+import worker, { buildDiff, MAX_ATTEMPTS, runGateJob, type Env } from "./worker.ts";
 import type { ChangedFile } from "./rules.ts";
 
 const SHA = "a".repeat(40), OLD = "b".repeat(40), GROUP = "c".repeat(40);
@@ -64,6 +64,24 @@ test("gate: only the plain 'workflow changed' finding is waived, never a specifi
 test("gate: renaming a sensitive file away counts too", () => {
   assert.equal(sensitiveFiles([{ filename: "old/ci.txt", previous_filename: ".github/workflows/ci.yml", status: "renamed" }]).length, 1);
   assert.equal(filesForPerson([{ filename: "old/owners.txt", previous_filename: ".github/CODEOWNERS", status: "renamed" }]).length, 1);
+});
+
+test("gate: Claude can't clear a file moved into a sensitive place, its content is not in the diff", () => {
+  const mv = (previous_filename: string, filename: string, over: Partial<ChangedFile> = {}): ChangedFile => ({ filename, previous_filename, status: "renamed", changes: 0, identical: true, ...over });
+  for (const f of [
+    mv("docs/notes.txt", ".claude/settings.json"), mv("docs/notes.txt", ".husky/pre-commit"), mv("a.txt", "CLAUDE.md"),
+    mv(".claude/notes.md", ".claude/settings.json"), // from one sensitive name to another that runs
+    mv("docs/notes.txt", ".npmrc", { changes: 1, patch: "@@ -1 +1 @@\n-a\n+b", identical: undefined }), // a small edit hides the rest too
+    mv("docs/notes.txt", ".npmrc", { status: "copied" }),
+  ]) {
+    const d = decide({ ...base, files: [f] });
+    assert.equal(d.blocked, true, f.filename);
+    assert.equal(d.reasons.length, 1, f.filename);
+    assert.equal(decide({ ...base, files: [f], genuineDependabot: true }).blocked, true, f.filename);
+  }
+  assert.equal(decide({ ...base, files: [mv("src/a.ts", "src/b.ts")] }).blocked, false);
+  assert.equal(decide({ ...base, files: [mv(".github/workflows/a.yml", ".github/workflows/b.yml")] }).blocked, false);
+  assert.match(buildDiff([mv("src/a.ts", "src/b.ts")]), /src\/b\.ts \(renamed from src\/a\.ts\)/);
 });
 
 test("gate: content nobody could read is never clean; images and plain renames are fine", () => {

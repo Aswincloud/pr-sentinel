@@ -92,6 +92,8 @@ A PR is **blocked** when any of these is true:
 - a rule above, or Claude, flagged it at medium or higher (a refusal counts);
 - Claude could not review it: down, over budget, too large, or a binary file. The
   Workers AI fallback can alert but never clear a merge;
+- an existing file was renamed or copied into one of the sensitive places below:
+  its content is not in the diff, so Claude could not read it;
 - it touches `CODEOWNERS`, which decides who may approve.
 
 Changing files that decide what runs is **not** a reason by itself: workflows and
